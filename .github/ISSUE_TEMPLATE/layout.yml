@@ -1,0 +1,31 @@
+name: Layout or focus problem
+description: Report a missed text field or an unexpected keyboard switch.
+title: "[Layout] "
+body:
+  - type: input
+    id: system
+    attributes:
+      label: Mac and versions
+      placeholder: "Apple Silicon or Intel, macOS, Resolve Free or Studio, ResolveKeyFix version"
+    validations:
+      required: true
+  - type: input
+    id: layouts
+    attributes:
+      label: Input sources and shortcut layout
+      description: Use the exact names shown by macOS, including variants.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps, expected behavior and actual behavior
+      description: Include the Resolve page, field or panel and the keys you pressed.
+    validations:
+      required: true
+  - type: textarea
+    id: events
+    attributes:
+      label: Optional focus diagnostics
+      description: Paste only the relevant lines. Remove private details before posting.
+      render: text

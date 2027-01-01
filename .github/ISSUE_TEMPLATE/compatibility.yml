@@ -1,0 +1,25 @@
+name: Share a working setup
+description: Help expand the compatibility table.
+title: "[Compatibility] "
+body:
+  - type: input
+    id: system
+    attributes:
+      label: Mac and versions
+      placeholder: "Apple Silicon or Intel, macOS, Resolve Free or Studio, ResolveKeyFix version"
+    validations:
+      required: true
+  - type: input
+    id: layouts
+    attributes:
+      label: Input sources and shortcut layout
+      description: Use the exact names shown in macOS.
+    validations:
+      required: true
+  - type: textarea
+    id: tested
+    attributes:
+      label: What did you test?
+      description: Mention which fields restored the layout, which shortcuts worked and any limitations.
+    validations:
+      required: true
