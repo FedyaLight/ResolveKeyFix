@@ -1,79 +1,82 @@
-#!/usr/bin/env bash
+#!/bin/zsh
 set -euo pipefail
 
-ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
+export PATH="$HOME/.blood/bin:$PATH"
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 APP_NAME="ResolveKeyFix"
-BUILD_DIR="$ROOT_DIR/build"
-INSTALL_PATH="/Applications/$APP_NAME.app"
-cd "$ROOT_DIR"
+BUNDLE_ID="com.fedaefimov.ResolveKeyFix"
+BUILD_DIR="${ROOT}/build"
+INSTALL_PATH="/Applications/${APP_NAME}.app"
+SIGN_ID="${RESOLVEKEYFIX_SIGN_ID:-$(security find-identity -v -p codesigning 2>/dev/null | awk '/Apple Development/ && !/REVOKED/ && !/CSSMERR_/ {print $2; exit}' || true)}"
 
-build_args=(-c release)
-case "${1:-}" in
-    --distribution)
-        BUILD_DIR="$BUILD_DIR/release"
-        build_args+=(--scratch-path .build/public --arch arm64 --arch x86_64)
-        ;;
-    --install|"") ;;
-    *) echo "Use --install, --distribution or no argument." >&2; exit 2 ;;
-esac
-APP_BUNDLE="$BUILD_DIR/$APP_NAME.app"
-
-echo "==> Building $APP_NAME (release)..."
-swift build "${build_args[@]}"
-BIN_PATH="$(swift build "${build_args[@]}" --show-bin-path)/$APP_NAME"
-if [[ ! -x "$BIN_PATH" ]]; then
-    echo "Error: compiled binary not found at $BIN_PATH" >&2
-    exit 1
-fi
-
-echo "==> Assembling $APP_BUNDLE..."
-rm -rf "$APP_BUNDLE"
-mkdir -p "$APP_BUNDLE/Contents/MacOS" "$APP_BUNDLE/Contents/Resources"
-cp "$BIN_PATH" "$APP_BUNDLE/Contents/MacOS/$APP_NAME"
-cp "$ROOT_DIR/Resources/Info.plist" "$APP_BUNDLE/Contents/Info.plist"
-for localization in "$ROOT_DIR"/Resources/*.lproj; do
-    plutil -lint "$localization/Localizable.strings"
-    cp -R "$localization" "$APP_BUNDLE/Contents/Resources/"
+INSTALL_FLAG=0
+DIST_FLAG=0
+for arg in "$@"; do
+    case "$arg" in
+        --install) INSTALL_FLAG=1 ;;
+        --distribution) DIST_FLAG=1 ;;
+        *) echo "Usage: $0 [--install] [--distribution]" >&2; exit 2 ;;
+    esac
 done
-if [[ -f "$ROOT_DIR/Resources/AppIcon.icns" ]]; then
-    cp "$ROOT_DIR/Resources/AppIcon.icns" "$APP_BUNDLE/Contents/Resources/AppIcon.icns"
-fi
-chmod +x "$APP_BUNDLE/Contents/MacOS/$APP_NAME"
 
-cp "$ROOT_DIR/LICENSE" "$APP_BUNDLE/Contents/Resources/LICENSE.txt"
-# Never include a developer's personal signing identity in a public release.
-SIGN_IDENTITY=""
-if [[ "${1:-}" == "--distribution" ]]; then
-    # Strip debug symbols and local build paths before re-signing.
-    xcrun strip -S -x "$APP_BUNDLE/Contents/MacOS/$APP_NAME"
-    architectures="$(lipo -archs "$APP_BUNDLE/Contents/MacOS/$APP_NAME")"
-    for arch in arm64 x86_64; do
-        if [[ " $architectures " != *" $arch "* ]]; then
-            echo "Missing architecture: $arch" >&2
-            exit 1
-        fi
-    done
+if [ "$DIST_FLAG" -eq 1 ]; then
+    OUT_DIR="${BUILD_DIR}/release"
 else
-    # Keep local Accessibility permissions stable across rebuilds when possible.
-    SIGN_IDENTITY="$(security find-identity -v -p codesigning 2>/dev/null | awk '/Apple Development/ && !/CSSMERR_/ { print $2; exit }' || true)"
+    OUT_DIR="${BUILD_DIR}"
 fi
-if [[ -n "$SIGN_IDENTITY" ]]; then
-    echo "==> Code signing with local Apple Development identity..."
-    codesign --force --deep --sign "$SIGN_IDENTITY" "$APP_BUNDLE"
+APP_BUNDLE="${OUT_DIR}/${APP_NAME}.app"
+
+cd "$ROOT"
+mkdir -p "$OUT_DIR"
+
+echo "1/4 Checking, testing, and linting Blood sources..."
+blood check
+blood test
+blood lint
+
+echo "2/4 Compiling LTO-optimized arm64 binary..."
+blood build --release --opt s --lto thin -o "${OUT_DIR}/${APP_NAME}"
+if [ "$DIST_FLAG" -eq 1 ]; then
+    xcrun strip -S -x "${OUT_DIR}/${APP_NAME}" 2>/dev/null || true
 else
-    echo "==> Code signing ad-hoc (-)..."
-    codesign --force --deep --sign - "$APP_BUNDLE"
+    strip -x "${OUT_DIR}/${APP_NAME}" 2>/dev/null || true
 fi
 
-codesign --verify --deep --strict --verbose=2 "$APP_BUNDLE"
+echo "3/4 Packaging ${APP_BUNDLE}..."
+rm -rf "${APP_BUNDLE}"
+mkdir -p "${APP_BUNDLE}/Contents/MacOS" "${APP_BUNDLE}/Contents/Resources"
+cp "${OUT_DIR}/${APP_NAME}" "${APP_BUNDLE}/Contents/MacOS/${APP_NAME}"
+chmod +x "${APP_BUNDLE}/Contents/MacOS/${APP_NAME}"
+cp "${ROOT}/Resources/Info.plist" "${APP_BUNDLE}/Contents/Info.plist"
+if [ -f "${ROOT}/Resources/AppIcon.icns" ]; then
+    cp "${ROOT}/Resources/AppIcon.icns" "${APP_BUNDLE}/Contents/Resources/AppIcon.icns"
+fi
+if [ -f "${ROOT}/LICENSE" ]; then
+    cp "${ROOT}/LICENSE" "${APP_BUNDLE}/Contents/Resources/LICENSE.txt"
+fi
 
-if [[ "${1:-}" == "--install" ]]; then
-    echo "==> Installing to $INSTALL_PATH..."
-    pkill -x "$APP_NAME" 2>/dev/null || true
+echo "4/4 Signing ${APP_BUNDLE}..."
+if [ "$DIST_FLAG" -eq 0 ] && [ -n "${SIGN_ID}" ]; then
+    codesign --force --deep --sign "${SIGN_ID}" "${APP_BUNDLE}"
+else
+    codesign --force --deep --sign - "${APP_BUNDLE}"
+fi
+codesign --verify --deep --strict --verbose "${APP_BUNDLE}"
+
+if [ "$INSTALL_FLAG" -eq 1 ]; then
+    echo "Installing to ${INSTALL_PATH}..."
+    UID_NUM="$(id -u)"
+    launchctl bootout "gui/${UID_NUM}/${BUNDLE_ID}" 2>/dev/null || true
+    pkill -x "${APP_NAME}" 2>/dev/null || true
     sleep 0.3
-    rm -rf "$INSTALL_PATH"
-    ditto "$APP_BUNDLE" "$INSTALL_PATH"
-    echo "==> Installed: $INSTALL_PATH"
+    rm -rf "${INSTALL_PATH}"
+    ditto "${APP_BUNDLE}" "${INSTALL_PATH}"
+    if [ -f "$HOME/Library/LaunchAgents/${BUNDLE_ID}.plist" ]; then
+        launchctl enable "gui/${UID_NUM}/${BUNDLE_ID}" 2>/dev/null || true
+        launchctl bootstrap "gui/${UID_NUM}" "$HOME/Library/LaunchAgents/${BUNDLE_ID}.plist" 2>/dev/null || true
+    fi
+    echo "Installed: ${INSTALL_PATH}"
 fi
 
-echo "==> Done: $APP_BUNDLE"
+ls -lh "${APP_BUNDLE}/Contents/MacOS/${APP_NAME}"
+echo "Done: ${APP_BUNDLE}"

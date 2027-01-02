@@ -1,0 +1,262 @@
+namespace resolvekeyfix
+
+pub const SERVICE_LABEL: str = "com.fedaefimov.ResolveKeyFix"
+
+pub extern service RkfSys {
+    fn is_trusted() -> i32 = "rkf_is_trusted"
+    fn request_accessibility() -> i32 = "rkf_request_accessibility"
+    fn show_in_dock() = "rkf_show_in_dock"
+    fn get_uid() -> u32 = "rkf_get_uid"
+    fn daemon_pid(pid_path: std.ffi.CStr) -> i32 = "rkf_daemon_pid"
+    fn daemon_footprint_kb(pid: i32) -> i64 = "rkf_daemon_footprint_kb"
+    fn send_sighup(pid: i32) -> i32 = "rkf_send_sighup"
+    fn exec_path(mut buf: [u8]) -> u64 = "rkf_exec_path"
+    fn list_sources_json(mut buf: [u8]) -> u64 = "rkf_list_sources_json"
+    fn current_layout_id(mut buf: [u8]) -> u64 = "rkf_current_layout_id"
+    fn ipc_request(sock_path: std.ffi.CStr, cmd: u8, mut buf: [u8]) -> u64 = "rkf_ipc_request"
+    fn copy_clipboard(text: [u8]) -> i32 = "rkf_copy_clipboard"
+    fn run_daemon(
+        config_path: [u8],
+        pid_path: [u8],
+        sock_path: [u8],
+    ) -> i32 = "rkf_run_daemon"
+}
+
+pub struct Paths {
+    pub support_dir: str
+    pub config_file: str
+    pub pid_file: str
+    pub sock_file: str
+    pub launch_agents_dir: str
+    pub plist_file: str
+}
+
+pub fn resolve_paths() -> Paths needs { std.sys.Env, RkfSys } {
+    let home = std.sys.Env.var("HOME") ?? "/tmp"
+    let uid = RkfSys.get_uid()
+    let support = "$home/Library/Application Support/ResolveKeyFix"
+    let agents = "$home/Library/LaunchAgents"
+    Paths {
+        support_dir: support.clone(),
+        config_file: "$support/config.json",
+        pid_file: "$support/daemon.pid",
+        sock_file: "/tmp/resolvekeyfix-$uid.sock",
+        launch_agents_dir: agents.clone(),
+        plist_file: "$agents/$SERVICE_LABEL.plist",
+    }
+}
+
+pub fn load_config(paths: Paths) -> Config needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text(paths.config_file) catch {
+        std.sys.IoError { .. } => return Config {},
+        std.Malformed { .. } => return Config {},
+    }
+    std.json.decode<Config>(text) catch {
+        std.json.Bad { .. } => Config {},
+    }
+}
+
+pub fn save_config(paths: Paths, cfg: Config) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    std.sys.Fs.make_dir_all(paths.support_dir) catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("resolvekeyfix: cannot create support dir")
+            return false
+        },
+    }
+    let raw = std.json.encode(cfg)
+    let pretty = std.json.format_pretty(raw) catch {
+        std.json.Bad { .. } => raw,
+    }
+    std.sys.write_text(paths.config_file, pretty) catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("resolvekeyfix: cannot write config.json")
+            return false
+        },
+    }
+    true
+}
+
+pub fn current_exec_path() -> str needs { RkfSys } {
+    let buf = Vec.filled<u8>(4096u64, 0u8)
+    let n = RkfSys.exec_path(mut buf)
+    if n == 0u64 {
+        return "/Applications/ResolveKeyFix.app/Contents/MacOS/ResolveKeyFix"
+    }
+    let slice = buf.slice(0u64, n)
+    std.text.from_utf8(slice) catch {
+        std.Malformed { .. } => "/Applications/ResolveKeyFix.app/Contents/MacOS/ResolveKeyFix",
+    }
+}
+
+pub fn get_daemon_pid(paths: Paths) -> i32 needs { RkfSys } {
+    provide { std.mem.Arena } {
+        let c_pid = std.ffi.CStr.from_str(paths.pid_file) catch {
+            std.Malformed { .. } => return 0i32,
+        }
+        RkfSys.daemon_pid(c_pid)
+    }
+}
+
+pub fn reload_if_running(paths: Paths) needs { RkfSys } {
+    let _ = send_daemon_cmd(paths, 82u8) // 'R'
+    let pid = get_daemon_pid(paths)
+    if pid > 1i32 {
+        let _ = RkfSys.send_sighup(pid)
+    }
+}
+
+pub fn send_daemon_cmd(paths: Paths, cmd: u8) -> str needs { RkfSys } {
+    let buf = Vec.filled<u8>(65536u64, 0u8)
+    let n = provide { std.mem.Arena } {
+        let c_sock = std.ffi.CStr.from_str(paths.sock_file) catch {
+            std.Malformed { .. } => return "",
+        }
+        RkfSys.ipc_request(c_sock, cmd, mut buf)
+    }
+    if n == 0u64 { return "" }
+    let slice = buf.slice(0u64, n)
+    let decoded: Option<str> = try std.text.from_utf8(slice)
+    decoded ?? ""
+}
+
+pub fn query_daemon_snapshot(paths: Paths) -> Option<DaemonSnapshot> needs { RkfSys } {
+    let raw = send_daemon_cmd(paths, 83u8) // 'S'
+    if raw.is_empty() { return .None }
+    let snap = std.json.decode<DaemonSnapshot>(raw) catch {
+        std.json.Bad { .. } => return .None,
+    }
+    .Some(move snap)
+}
+
+pub fn list_local_sources() -> Vec<SourceInfo> needs { RkfSys } {
+    let buf = Vec.filled<u8>(32768u64, 0u8)
+    let n = RkfSys.list_sources_json(mut buf)
+    if n == 0u64 { return [] }
+    let slice = buf.slice(0u64, n)
+    let text = std.text.from_utf8(slice) catch {
+        std.Malformed { .. } => return [],
+    }
+    std.json.decode<Vec<SourceInfo>>(text) catch {
+        std.json.Bad { .. } => [],
+    }
+}
+
+pub fn get_local_current_layout_id() -> str needs { RkfSys } {
+    let buf = Vec.filled<u8>(512u64, 0u8)
+    let n = RkfSys.current_layout_id(mut buf)
+    if n == 0u64 { return "" }
+    let slice = buf.slice(0u64, n)
+    let decoded: Option<str> = try std.text.from_utf8(slice)
+    decoded ?? ""
+}
+
+pub fn copy_text_to_clipboard(text: str) needs { RkfSys } {
+    let bytes = std.bytes.of_str(text)
+    let _ = RkfSys.copy_clipboard(bytes)
+}
+
+priv fn run_cmd(program: str, move args: Vec<str>) -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command(program)
+    cmd.args = move args
+    let res: Option<std.sys.Output> = try std.sys.Process.run(cmd)
+    res.is_some()
+}
+
+priv fn escape_xml(s: str) -> str {
+    let out = s.replace("&", "&amp;")
+    out = out.replace("<", "&lt;")
+    out = out.replace(">", "&gt;")
+    out
+}
+
+priv fn render_plist(exe_path: str) -> str {
+    let safe_exe = escape_xml(exe_path)
+    """
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>$SERVICE_LABEL</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>$safe_exe</string>
+        <string>--daemon</string>
+    </array>
+    <key>AssociatedBundleIdentifiers</key>
+    <array>
+        <string>$SERVICE_LABEL</string>
+    </array>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>KeepAlive</key>
+    <true/>
+    <key>ProcessType</key>
+    <string>Interactive</string>
+</dict>
+</plist>
+"""
+}
+
+pub fn start_service(paths: Paths, cfg: Config) -> bool needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, RkfSys } {
+    if !save_config(paths, cfg) {
+        return false
+    }
+    std.sys.Fs.make_dir_all(paths.launch_agents_dir) catch {
+        std.sys.IoError { .. } => return false,
+    }
+    let exe = current_exec_path()
+    let plist = render_plist(exe)
+    std.sys.write_text(paths.plist_file, plist) catch {
+        std.sys.IoError { .. } => return false,
+    }
+
+    let uid = RkfSys.get_uid()
+    let domain = "gui/$uid"
+    let target = "$domain/$SERVICE_LABEL"
+
+    let _ = run_cmd("/bin/launchctl", ["bootout", target.clone()])
+    let _ = run_cmd("/bin/launchctl", ["enable", target])
+    run_cmd("/bin/launchctl", ["bootstrap", domain, paths.plist_file.clone()])
+}
+
+pub fn stop_service(paths: Paths) -> bool needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, RkfSys } {
+    let uid = RkfSys.get_uid()
+    let target = "gui/$uid/$SERVICE_LABEL"
+    let _ = run_cmd("/bin/launchctl", ["bootout", target])
+    let exists = std.sys.Fs.exists(paths.plist_file) catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !exists {
+        return true
+    }
+    std.sys.Fs.remove(paths.plist_file) catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("resolvekeyfix: cannot remove LaunchAgent plist")
+            return false
+        },
+    }
+    true
+}
+
+pub fn open_accessibility_settings() needs { std.sys.Process, RkfSys } {
+    let _ = RkfSys.request_accessibility()
+    let _ = run_cmd(
+        "/usr/bin/open",
+        ["x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension?Privacy_Accessibility"],
+    )
+}
+
+pub fn run_daemon_loop(paths: Paths) -> u8 needs { std.sys.Fs, std.sys.Stdio, RkfSys } {
+    std.sys.Fs.make_dir_all(paths.support_dir) catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("resolvekeyfix: cannot create support dir")
+            return 1u8
+        },
+    }
+    let cfg_b = std.bytes.of_str(paths.config_file)
+    let pid_b = std.bytes.of_str(paths.pid_file)
+    let sock_b = std.bytes.of_str(paths.sock_file)
+    let rc = RkfSys.run_daemon(cfg_b, pid_b, sock_b)
+    if rc == 0i32 { 0u8 } else { 1u8 }
+}

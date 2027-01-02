@@ -1,0 +1,362 @@
+namespace resolvekeyfix
+
+priv fn apply_action(act: Option<LayoutAction>, mut sm: LayoutStateMachine) -> Option<str> {
+    match act {
+        .None => .None,
+        .Some(a) => {
+            sm_handle_programmatic_layout_applied(mut sm, a.target_layout_id)
+            .Some(a.target_layout_id.clone())
+        },
+    }
+}
+
+priv fn some_str(s: str) -> Option<str> {
+    Option<str>.Some(s.clone())
+}
+
+test "resolve focus classifier distinguishes editable qt5 widgets" {
+    assert !is_editable_text(FocusElementInfo { role: "AXSplitGroup" })
+    assert !is_editable_text(FocusElementInfo { role: "AXSlider", is_value_settable: true })
+    assert !is_editable_text(FocusElementInfo { role: "AXComboBox" })
+    assert is_editable_text(FocusElementInfo { role: "AXComboBox", is_value_settable: true, is_selected_text_range_settable: true })
+    assert is_editable_text(FocusElementInfo { role: "AXTextField", is_value_settable: true, is_selected_text_range_settable: true })
+    assert is_editable_text(FocusElementInfo { role: "AXTextArea", is_value_settable: true, is_selected_text_range_settable: true })
+    assert !is_editable_text(FocusElementInfo { role: "AXTextField" })
+    assert !is_editable_text(FocusElementInfo { role: "AXScrollBar", is_value_settable: true })
+    assert is_editable_text(FocusElementInfo { role: "AXGroup", is_selected_text_range_settable: true })
+    assert is_editable_text(FocusElementInfo { role: "AXWebArea", is_selected_text_range_settable: true })
+    assert !is_editable_text(FocusElementInfo { role: "AXWebArea", is_value_settable: true })
+}
+
+test "input source badges use primary language tag" {
+    let cases: Vec<(str, str)> = [
+        ("el", "EL"),
+        ("fr-CA", "FR"),
+        ("sr_Latn", "SR"),
+        ("fil-Tglg", "FIL"),
+        ("zh-Hans", "ZH"),
+        ("ar", "AR"),
+        ("he", "HE"),
+        ("ja", "JA"),
+        ("uk", "UK"),
+    ]
+    for i in 0u64..cases.len() {
+        let (tag, expected) = cases[i]
+        let s = make_input_source("vendor.fixed-id", "Custom", false, some_str(tag))
+        assert short_badge(s) == expected
+    }
+}
+
+test "input source badges fallback cleanly when language tag is missing" {
+    let bad_tags: Vec<Option<str>> = [
+        Option<str>.None,
+        Option<str>.Some(""),
+        Option<str>.Some("und"),
+        Option<str>.Some("123"),
+        Option<str>.Some("invalid"),
+        Option<str>.Some("zxx"),
+        Option<str>.Some("mul"),
+    ]
+    for i in 0u64..bad_tags.len() {
+        let tag: Option<str> = match bad_tags[i] {
+            .Some(t) => Option<str>.Some(t.clone()),
+            .None => Option<str>.None,
+        }
+        let s = make_input_source("vendor.layout", "Violet", true, tag)
+        assert short_badge(s) == "VI"
+    }
+    assert short_badge(make_input_source("vendor.mode", "가", false, Option<str>.None)) == "가"
+    assert short_badge(make_input_source("vendor.mode", "", false, Option<str>.None)) == "KB"
+    assert short_badge(make_input_source("vendor.mode", "123", false, Option<str>.None)) == "KB"
+}
+
+test "shortcut source selection respects exact preference then english then first ascii" {
+    let local = make_input_source("one", "Sample", true, some_str("de"))
+    let variant = make_input_source("two", "Sample", true, some_str("de-DE"))
+    let default_layout = make_input_source("third-party.layout", "Sample", true, some_str("en-GB"))
+    let other = make_input_source("other", "Sample", false, some_str("ka"))
+    let sources: Vec<InputSourceDescriptor> = [other, local, variant, default_layout]
+
+    assert shortcut_source_id(sources, some_str("two")) == some_str("two")
+    assert shortcut_source_id(sources, Option<str>.None) == some_str("third-party.layout")
+    assert shortcut_source_id(sources, some_str("removed")) == some_str("third-party.layout")
+    assert shortcut_source_id(sources, some_str("other")) == some_str("third-party.layout")
+
+    let no_en: Vec<InputSourceDescriptor> = [
+        make_input_source("other", "Sample", false, some_str("ka")),
+        make_input_source("one", "Sample", true, some_str("de")),
+    ]
+    assert shortcut_source_id(no_en, Option<str>.None) == some_str("one")
+
+    let no_ascii: Vec<InputSourceDescriptor> = [
+        make_input_source("other", "Sample", false, some_str("ka")),
+    ]
+    assert shortcut_source_id(no_ascii, Option<str>.None).is_none()
+
+    let empty: Vec<InputSourceDescriptor> = []
+    assert shortcut_source_id(empty, Option<str>.None).is_none()
+}
+
+test "full resolve lifecycle preserves typing layout" {
+    let sc = "test.shortcuts"
+    let ty = "test.typing"
+    let sm = make_state_machine(some_str(sc), ty)
+
+    assert apply_action(sm_handle_resolve_activated(mut sm, false, 1i64), mut sm) == some_str(sc)
+    assert sm_mode(sm) == LayoutFixMode.Shortcuts
+    assert sm.user_preferred_layout_id == ty
+
+    assert apply_action(sm_handle_focus_changed(mut sm, true, 2i64), mut sm) == some_str(ty)
+    assert sm_mode(sm) == LayoutFixMode.TextFieldUserLayout
+
+    assert apply_action(sm_handle_modifier_shortcut_state_changed(mut sm, true), mut sm) == some_str(sc)
+    assert sm_mode(sm) == LayoutFixMode.ModifierShortcut
+
+    assert apply_action(sm_handle_modifier_shortcut_state_changed(mut sm, false), mut sm) == some_str(ty)
+    assert sm_mode(sm) == LayoutFixMode.TextFieldUserLayout
+
+    assert apply_action(sm_handle_focus_changed(mut sm, false, 3i64), mut sm) == some_str(sc)
+    assert sm_mode(sm) == LayoutFixMode.Shortcuts
+
+    assert apply_action(sm_handle_resolve_deactivated(mut sm), mut sm) == some_str(ty)
+    assert sm_mode(sm) == LayoutFixMode.OutsideResolve
+}
+
+test "leaving text field while modifier held keeps shortcut layout on release" {
+    let sc = "test.shortcuts"
+    let ty = "test.typing"
+    let sm = make_state_machine(some_str(sc), ty)
+    let _ = apply_action(sm_handle_resolve_activated(mut sm, true, 1i64), mut sm)
+    assert sm.current_layout_id == ty
+
+    assert apply_action(sm_handle_modifier_shortcut_state_changed(mut sm, true), mut sm) == some_str(sc)
+    assert apply_action(sm_handle_focus_changed(mut sm, false, 2i64), mut sm).is_none()
+
+    assert apply_action(sm_handle_modifier_shortcut_state_changed(mut sm, false), mut sm).is_none()
+    assert sm.current_layout_id == sc
+    assert sm_mode(sm) == LayoutFixMode.Shortcuts
+
+    assert apply_action(sm_handle_resolve_deactivated(mut sm), mut sm) == some_str(ty)
+}
+
+test "manual override respected until focus change or escape" {
+    let sc = "test.shortcuts"
+    let ty = "test.typing"
+    let sm = make_state_machine(some_str(sc), ty)
+    let _ = apply_action(sm_handle_resolve_activated(mut sm, false, 1i64), mut sm)
+    assert sm.current_layout_id == sc
+
+    sm_handle_manual_user_layout_changed(mut sm, ty)
+    assert sm_mode(sm) == LayoutFixMode.ManualOverride
+
+    assert apply_action(sm_handle_focus_changed(mut sm, false, 1i64), mut sm).is_none()
+    assert sm.current_layout_id == ty
+
+    assert apply_action(sm_handle_escape_pressed(mut sm), mut sm) == some_str(sc)
+    assert sm_mode(sm) == LayoutFixMode.Shortcuts
+
+    sm_handle_manual_user_layout_changed(mut sm, ty)
+    assert sm_mode(sm) == LayoutFixMode.ManualOverride
+    assert apply_action(sm_handle_focus_changed(mut sm, false, 2i64), mut sm) == some_str(sc)
+    assert sm_mode(sm) == LayoutFixMode.Shortcuts
+}
+
+test "system layout switch space chord cancels modifier restore" {
+    let sc = "test.shortcuts"
+    let ty = "test.typing"
+    let sm = make_state_machine(some_str(sc), ty)
+    let _ = apply_action(sm_handle_resolve_activated(mut sm, true, 1i64), mut sm)
+
+    assert apply_action(sm_handle_modifier_shortcut_state_changed(mut sm, true), mut sm) == some_str(sc)
+    sm_handle_space_pressed_while_modifier_held(mut sm, true)
+    assert apply_action(sm_handle_modifier_shortcut_state_changed(mut sm, false), mut sm).is_none()
+    assert sm.current_layout_id == sc
+}
+
+test "shortcut layout can also be chosen for typing" {
+    let sc = "test.shortcuts"
+    let ty = "test.typing"
+    let sm = make_state_machine(some_str(sc), ty)
+    let _ = apply_action(sm_handle_resolve_activated(mut sm, true, 1i64), mut sm)
+    sm_handle_manual_user_layout_changed(mut sm, sc)
+
+    assert sm.user_preferred_layout_id == sc
+    assert apply_action(sm_handle_focus_changed(mut sm, false, 2i64), mut sm).is_none()
+    assert apply_action(sm_handle_focus_changed(mut sm, true, 3i64), mut sm).is_none()
+    assert sm.current_layout_id == sc
+}
+
+test "duplicate shortcut notifications preserve typing layout" {
+    let sc = "test.shortcuts"
+    let ty = "test.typing"
+    let sm = make_state_machine(some_str(sc), sc)
+    let _ = apply_action(sm_handle_resolve_activated(mut sm, true, 1i64), mut sm)
+
+    sm_handle_manual_user_layout_changed(mut sm, ty)
+    assert sm.user_preferred_layout_id == ty
+
+    assert apply_action(sm_handle_focus_changed(mut sm, false, 2i64), mut sm) == some_str(sc)
+    assert sm.current_layout_id == sc
+
+    sm_handle_manual_user_layout_changed(mut sm, sc)
+    assert sm.user_preferred_layout_id == ty
+
+    assert apply_action(sm_handle_focus_changed(mut sm, true, 3i64), mut sm) == some_str(ty)
+    assert sm.current_layout_id == ty
+
+    assert apply_action(sm_handle_focus_changed(mut sm, false, 4i64), mut sm) == some_str(sc)
+    sm_handle_manual_user_layout_changed(mut sm, sc)
+    assert apply_action(sm_handle_resolve_deactivated(mut sm), mut sm) == some_str(ty)
+}
+
+test "quit restores user layout without mutating enabled state" {
+    let sc = "test.shortcuts"
+    let ty = "test.typing"
+    let sm = make_state_machine(some_str(sc), ty)
+    let _ = apply_action(sm_handle_resolve_activated(mut sm, false, 1i64), mut sm)
+    assert sm.current_layout_id == sc
+
+    assert apply_action(sm_handle_quit(mut sm), mut sm) == some_str(ty)
+    assert sm.is_enabled
+}
+
+test "switching between three input sources preserves exact last selection" {
+    let sc = "test.shortcuts"
+    let ty = "test.typing"
+    let variant = "vendor.layout.variant"
+    let other = "vendor.inputmethod.mode"
+    let sm = make_state_machine(some_str(sc), ty)
+
+    assert apply_action(sm_handle_resolve_activated(mut sm, false, 1i64), mut sm) == some_str(sc)
+    assert apply_action(sm_handle_focus_changed(mut sm, true, 2i64), mut sm) == some_str(ty)
+    sm_handle_manual_user_layout_changed(mut sm, variant)
+    assert apply_action(sm_handle_focus_changed(mut sm, false, 3i64), mut sm) == some_str(sc)
+    sm_handle_manual_user_layout_changed(mut sm, sc)
+    assert apply_action(sm_handle_focus_changed(mut sm, true, 4i64), mut sm) == some_str(variant)
+    assert apply_action(sm_handle_modifier_shortcut_state_changed(mut sm, true), mut sm) == some_str(sc)
+    assert apply_action(sm_handle_modifier_shortcut_state_changed(mut sm, false), mut sm) == some_str(variant)
+    assert apply_action(sm_handle_focus_changed(mut sm, false, 5i64), mut sm) == some_str(sc)
+    assert apply_action(sm_handle_resolve_deactivated(mut sm), mut sm) == some_str(variant)
+    sm_handle_manual_user_layout_changed(mut sm, other)
+    assert apply_action(sm_handle_resolve_activated(mut sm, true, 6i64), mut sm).is_none()
+    assert sm.current_layout_id == other
+    assert sm.user_preferred_layout_id == other
+}
+
+test "choosing new shortcut target does not replace typing layout" {
+    let sc = "test.shortcuts"
+    let ty = "test.typing"
+    let other = "vendor.alternative"
+    let sm = make_state_machine(some_str(sc), ty)
+    let _ = apply_action(sm_handle_resolve_activated(mut sm, false, 1i64), mut sm)
+    assert apply_action(sm_set_shortcut_layout_id(mut sm, some_str(other)), mut sm) == some_str(other)
+    assert apply_action(sm_handle_focus_changed(mut sm, true, 2i64), mut sm) == some_str(ty)
+    assert apply_action(sm_set_shortcut_layout_id(mut sm, some_str(sc)), mut sm).is_none()
+    assert sm.current_layout_id == ty
+    assert apply_action(sm_handle_focus_changed(mut sm, false, 3i64), mut sm) == some_str(sc)
+    assert apply_action(sm_handle_resolve_deactivated(mut sm), mut sm) == some_str(ty)
+}
+
+test "no eligible shortcut source leaves typing alone and recovers" {
+    let sc = "test.shortcuts"
+    let ty = "test.typing"
+    let sm = make_state_machine(Option<str>.None, ty)
+    assert apply_action(sm_handle_resolve_activated(mut sm, false, 1i64), mut sm).is_none()
+    assert sm_mode(sm) == LayoutFixMode.NoShortcutLayout
+    assert apply_action(sm_handle_modifier_shortcut_state_changed(mut sm, true), mut sm).is_none()
+    assert apply_action(sm_set_shortcut_layout_id(mut sm, some_str(sc)), mut sm) == some_str(sc)
+    assert apply_action(sm_set_shortcut_layout_id(mut sm, Option<str>.None), mut sm) == some_str(ty)
+    assert sm_mode(sm) == LayoutFixMode.NoShortcutLayout
+}
+
+test "enabled sources change preserves typing and handles removed typing source" {
+    let sc = "test.shortcuts"
+    let ty = "test.typing"
+    let sm = make_state_machine(some_str(sc), ty)
+    let _ = apply_action(sm_handle_resolve_activated(mut sm, false, 1i64), mut sm)
+
+    let first = make_input_source(ty, "First", false, some_str("el"))
+    let second = make_input_source(sc, "Second", true, some_str("it"))
+    let third = make_input_source("test.new", "Third", true, some_str("de"))
+
+    let all3: Vec<InputSourceDescriptor> = [first, second, third]
+    let added = sm_handle_enabled_sources_changed(mut sm, all3, some_str("test.new"))
+    assert apply_action(added, mut sm) == some_str("test.new")
+    assert sm.user_preferred_layout_id == ty
+
+    let only2: Vec<InputSourceDescriptor> = [
+        make_input_source(sc, "Second", true, some_str("it")),
+        make_input_source("test.new", "Third", true, some_str("de")),
+    ]
+    let removed = sm_handle_enabled_sources_changed(mut sm, only2, some_str("test.new"))
+    assert removed.is_none()
+    assert sm.user_preferred_layout_id == "test.new"
+    assert sm_handle_focus_changed(mut sm, true, 2i64).is_none()
+}
+
+test "config and snapshot json roundtrip" {
+    let cfg = Config {
+        enabled: true,
+        fix_modifiers_in_text_fields: false,
+        restore_layout_on_leave: true,
+        shortcut_layout_id: "com.apple.keylayout.ABC",
+    }
+    let enc = std.json.encode(cfg)
+    let dec = std.json.decode<Config>(enc)?
+    assert dec == cfg
+
+    let snap = DaemonSnapshot {
+        trusted: true,
+        resolve_running: true,
+        resolve_active: true,
+        mode: 3u8,
+        current_layout_id: "com.apple.keylayout.ABC",
+        user_preferred_layout_id: "com.apple.keylayout.Russian",
+        shortcut_layout_id: "com.apple.keylayout.ABC",
+        focus_present: true,
+        focus_role: "AXTextField",
+        focus_subrole: "",
+        focus_val_settable: true,
+        focus_sel_settable: true,
+        focus_editable: true,
+        logging_enabled: true,
+        sources: [SourceInfo { id: "com.apple.keylayout.ABC", name: "ABC", ascii: true, lang: "en" }],
+        log_lines: ["[12:00:00.000] Monitoring active"],
+    }
+    let senc = std.json.encode(snap)
+    let sdec = std.json.decode<DaemonSnapshot>(senc)?
+    assert sdec == snap
+}
+
+test "c abi state machine handle roundtrip" {
+    let sc = std.bytes.of_str("com.apple.keylayout.ABC")
+    let ru = std.bytes.of_str("com.apple.keylayout.Russian")
+    let h = rkf_sm_create(sc, ru, 1u8, 1u8, 1u8)
+    assert h != 0u64
+
+    let out = Vec.filled<u8>(128u64, 0u8)
+    let out_len: u32 = 0u32
+    let reason: u8 = 0u8
+    let has = rkf_sm_on_resolve_activated(h, 0u8, 1i64, mut out, mut out_len, mut reason)
+    assert has == 1u8
+    assert out_len == sc.len().to_u32()
+    rkf_sm_on_programmatic_applied(h, sc)
+
+    let mode: u8 = 0u8
+    let en: u8 = 0u8
+    let act: u8 = 0u8
+    let cur = Vec.filled<u8>(128u64, 0u8)
+    let usr = Vec.filled<u8>(128u64, 0u8)
+    let scb = Vec.filled<u8>(128u64, 0u8)
+    let cl: u32 = 0u32
+    let ul: u32 = 0u32
+    let sl: u32 = 0u32
+    rkf_sm_get_state(h, mut mode, mut en, mut act, mut cur, mut cl, mut usr, mut ul, mut scb, mut sl)
+    assert mode == mode_to_u8(LayoutFixMode.Shortcuts)
+    assert en == 1u8
+    assert act == 1u8
+    assert cl == sc.len().to_u32()
+    assert ul == ru.len().to_u32()
+
+    rkf_sm_destroy(h)
+}

@@ -1,0 +1,17 @@
+Package {
+    name: "resolvekeyfix"
+    version: "2.0.0"
+    entry: "resolvekeyfix.main"
+    deps: [
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] },
+        Dep { name: "ui.app", source: .Blood, allow_ffi: true },
+    ]
+    ffi: .Some { value: Ffi {
+        symbols: ["rkf_*"]
+        macos: Link {
+            c_sources: ["native/resolvekeyfix_mac.c"]
+            c_flags: ["-O2", "-std=c11", "-Wall", "-Wextra", "-Wno-unused-parameter"]
+            frameworks: ["CoreFoundation", "CoreGraphics", "ApplicationServices", "Carbon", "AppKit", "Foundation"]
+        }
+    } }
+}

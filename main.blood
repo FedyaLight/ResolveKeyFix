@@ -1,0 +1,616 @@
+namespace resolvekeyfix
+
+@derive(Copy, Eq)
+pub enum Msg {
+    SelectTab { index: u64 }
+    ToggleService
+    ToggleFixModifiers
+    ToggleRestoreOnLeave
+    ToggleLayoutMenu
+    PickShortcutLayout { index: u64 }
+    ToggleLogging
+    CopyLog
+    ClearLog
+    OpenAccessibility
+    Refresh
+}
+
+pub struct AppState {
+    pub paths: Paths
+    pub cfg: Config
+    pub active_tab: u64 = 0u64
+    pub layout_menu_open: bool = false
+    pub daemon_pid: i32 = 0i32
+    pub footprint_kb: i64 = 0i64
+    pub trusted: bool = false
+    pub plist_installed: bool = false
+    pub snap: DaemonSnapshot = DaemonSnapshot {}
+    pub has_snap: bool = false
+    pub sources: Vec<SourceInfo> = []
+    pub local_layout_id: str = ""
+    pub copied_ticks: u8 = 0u8
+}
+
+priv fn refresh_state(mut s: AppState) needs { std.sys.Fs, RkfSys } {
+    s.trusted = RkfSys.is_trusted() != 0i32
+    s.daemon_pid = get_daemon_pid(s.paths)
+    s.footprint_kb = if s.daemon_pid > 1i32 {
+        RkfSys.daemon_footprint_kb(s.daemon_pid)
+    } else {
+        0i64
+    }
+    s.plist_installed = std.sys.Fs.exists(s.paths.plist_file) catch {
+        std.sys.IoError { .. } => false,
+    }
+    if s.daemon_pid > 1i32 {
+        match query_daemon_snapshot(s.paths) {
+            .Some(snap) => {
+                s.sources = clone_sources(snap.sources)
+                s.snap = move snap
+                s.has_snap = true
+            },
+            .None => {
+                s.has_snap = false
+                s.sources = list_local_sources()
+                s.local_layout_id = get_local_current_layout_id()
+            },
+        }
+    } else {
+        s.has_snap = false
+        s.snap = DaemonSnapshot {}
+        s.sources = list_local_sources()
+        s.local_layout_id = get_local_current_layout_id()
+    }
+    if s.copied_ticks > 0u8 {
+        s.copied_ticks = s.copied_ticks - 1u8
+    }
+}
+
+priv fn clone_sources(src: [SourceInfo]) -> Vec<SourceInfo> {
+    let out: Vec<SourceInfo> = []
+    for i in 0u64..src.len() {
+        out.push(SourceInfo {
+            id: src[i].id.clone(),
+            name: src[i].name.clone(),
+            ascii: src[i].ascii,
+            lang: src[i].lang.clone(),
+        })
+    }
+    out
+}
+
+priv fn format_ram(kb: i64) -> str {
+    if kb <= 0i64 { return "" }
+    let mb_tenths = (kb * 10i64 + 512i64) / 1024i64
+    let whole = mb_tenths / 10i64
+    let frac = mb_tenths - whole * 10i64
+    "${whole}.${frac} MB"
+}
+
+priv fn source_name(sources: [SourceInfo], id: str) -> str {
+    if id.is_empty() { return "-" }
+    for i in 0u64..sources.len() {
+        if sources[i].id == id {
+            return sources[i].name.clone()
+        }
+    }
+    id.clone()
+}
+
+priv fn source_badge(sources: [SourceInfo], id: str) -> str {
+    for i in 0u64..sources.len() {
+        if sources[i].id == id {
+            let lang: Option<str> = if sources[i].lang.is_empty() { Option<str>.None } else { Option<str>.Some(sources[i].lang.clone()) }
+            let desc = make_input_source(sources[i].id, sources[i].name, sources[i].ascii, lang)
+            return short_badge(desc)
+        }
+    }
+    "KB"
+}
+
+priv fn ascii_sources(sources: [SourceInfo]) -> Vec<SourceInfo> {
+    let out: Vec<SourceInfo> = []
+    for i in 0u64..sources.len() {
+        if sources[i].ascii {
+            out.push(SourceInfo {
+                id: sources[i].id.clone(),
+                name: sources[i].name.clone(),
+                ascii: true,
+                lang: sources[i].lang.clone(),
+            })
+        }
+    }
+    out
+}
+
+priv fn draw_inset_divider(mut v: ui.View<Msg>, key: str) {
+    v.col(key, ui.Box { w: .Fill, h: .Hug, pad: ui.Insets.xy(16.0, 0.0) }) { mut v =>
+        ui.kit.divider_oriented(mut v, "line", .Horizontal, .Dark)
+    }
+}
+
+priv fn draw_kv_row(
+    mut v: ui.View<Msg>,
+    key: str,
+    label: str,
+    value: str,
+    label_st: ui.StyleId,
+    val_st: ui.StyleId,
+) {
+    v.row(key, ui.Box { w: .Fill, align: .Center, justify: .SpaceBetween, gap: 12.0 }) { mut v =>
+        v.text("k", label, label_st)
+        v.text("v", value, val_st)
+    }
+}
+
+priv fn draw_settings_tab(
+    mut v: ui.View<Msg>,
+    s: AppState,
+    label_st: ui.StyleId,
+    warn_st: ui.StyleId,
+) {
+    let running = s.daemon_pid > 1i32
+
+    if !s.trusted {
+        v.row(
+            "a11y_bar",
+            ui.Box {
+                w: .Fill,
+                align: .Center,
+                justify: .SpaceBetween,
+                gap: 8.0,
+                pad: ui.Insets { left: 16.0, top: 10.0, right: 16.0, bottom: 10.0 },
+            },
+        ) { mut v =>
+            v.text("a11y_lbl", "Accessibility permission required", warn_st)
+            ui.kit.button(
+                mut v,
+                "open_a11y",
+                "Open Settings",
+                ui.kit.ButtonStyle { kind: .Secondary, size: .Sm },
+                .Dark,
+                Msg.OpenAccessibility,
+            )
+        }
+        ui.kit.divider_oriented(mut v, "a11y_div", .Horizontal, .Dark)
+    }
+
+    v.col("settings_list", ui.Box { w: .Fill, h: .Hug, gap: 0.0, pad: ui.Insets { left: 0.0, top: 4.0, right: 0.0, bottom: 12.0 } }) { mut v =>
+        ui.kit.switch(mut v, "sw_service", "Run in background", running, Msg.ToggleService, .Dark)
+        draw_inset_divider(mut v, "div1")
+        ui.kit.switch(
+            mut v,
+            "sw_mods",
+            "Shortcut layout for Cmd / Ctrl in text fields",
+            s.cfg.fix_modifiers_in_text_fields,
+            Msg.ToggleFixModifiers,
+            .Dark,
+        )
+        draw_inset_divider(mut v, "div2")
+        ui.kit.switch(
+            mut v,
+            "sw_restore",
+            "Restore typing layout on leave",
+            s.cfg.restore_layout_on_leave,
+            Msg.ToggleRestoreOnLeave,
+            .Dark,
+        )
+        draw_inset_divider(mut v, "div3")
+
+        let ascii = ascii_sources(s.sources)
+        let options: Vec<str> = ["Automatic"]
+        let selected_idx: u64 = 0u64
+        for i in 0u64..ascii.len() {
+            options.push(ascii[i].name.clone())
+            if !s.cfg.shortcut_layout_id.is_empty() && ascii[i].id == s.cfg.shortcut_layout_id {
+                selected_idx = i + 1u64
+            }
+        }
+
+        v.col(
+            "layout_row",
+            ui.Box {
+                w: .Fill,
+                h: .Hug,
+                gap: 6.0,
+                pad: ui.Insets { left: 16.0, top: 12.0, right: 16.0, bottom: 4.0 },
+            },
+        ) { mut v =>
+            v.text("layout_lbl", "Shortcut layout", label_st)
+            ui.kit.select(
+                mut v,
+                "shortcut_select",
+                "Automatic",
+                options,
+                .Some(selected_idx),
+                s.layout_menu_open,
+                .Dark,
+                Msg.ToggleLayoutMenu,
+                { ix => Msg.PickShortcutLayout { index: ix } },
+            )
+        }
+    }
+}
+
+priv fn draw_diagnostics_tab(
+    mut v: ui.View<Msg>,
+    s: AppState,
+    label_st: ui.StyleId,
+    val_st: ui.StyleId,
+    ok_st: ui.StyleId,
+    warn_st: ui.StyleId,
+    mono_st: ui.StyleId,
+    muted_st: ui.StyleId,
+    log_box_st: ui.StyleId,
+) {
+    let running = s.daemon_pid > 1i32
+    let current_id = if s.has_snap { s.snap.current_layout_id.clone() } else { s.local_layout_id.clone() }
+    let badge = source_badge(s.sources, current_id)
+    let mode_text = if !running {
+        "Stopped"
+    } else if s.has_snap {
+        mode_label(mode_from_u8(s.snap.mode), badge)
+    } else {
+        "Connecting..."
+    }
+
+    let resolve_text = if !s.has_snap {
+        "-"
+    } else if s.snap.resolve_active {
+        "Active"
+    } else if s.snap.resolve_running {
+        "Background"
+    } else {
+        "Not running"
+    }
+
+    let a11y_text = if s.trusted { "Granted" } else { "Not granted" }
+    let a11y_st = if s.trusted { ok_st } else { warn_st }
+    let cur_name = source_name(s.sources, current_id)
+    let typing_name = if s.has_snap { source_name(s.sources, s.snap.user_preferred_layout_id) } else { "-" }
+    let sc_name = if s.has_snap { source_name(s.sources, s.snap.shortcut_layout_id) } else { "-" }
+
+    v.col(
+        "diag_kv",
+        ui.Box {
+            w: .Fill,
+            h: .Hug,
+            gap: 5.0,
+            pad: ui.Insets { left: 16.0, top: 12.0, right: 16.0, bottom: 10.0 },
+        },
+    ) { mut v =>
+        draw_kv_row(mut v, "kv_a11y", "Accessibility", a11y_text, label_st, a11y_st)
+        draw_kv_row(mut v, "kv_res", "DaVinci Resolve", resolve_text, label_st, val_st)
+        draw_kv_row(mut v, "kv_mode", "Mode", mode_text, label_st, val_st)
+        draw_kv_row(mut v, "kv_cur", "Current", cur_name, label_st, val_st)
+        draw_kv_row(mut v, "kv_typ", "Typing", typing_name, label_st, val_st)
+        draw_kv_row(mut v, "kv_sc", "Shortcut", sc_name, label_st, val_st)
+    }
+
+    draw_inset_divider(mut v, "diag_d1")
+
+    v.col(
+        "diag_focus",
+        ui.Box {
+            w: .Fill,
+            h: .Hug,
+            gap: 4.0,
+            pad: ui.Insets { left: 16.0, top: 10.0, right: 16.0, bottom: 10.0 },
+        },
+    ) { mut v =>
+        if s.has_snap && s.snap.focus_present {
+            v.row("focus_top", ui.Box { w: .Fill, align: .Center, justify: .SpaceBetween, gap: 8.0 }) { mut v =>
+                let role_disp = if s.snap.focus_role.is_empty() {
+                    "-"
+                } else if s.snap.focus_subrole.is_empty() {
+                    s.snap.focus_role.clone()
+                } else {
+                    "${s.snap.focus_role} (${s.snap.focus_subrole})"
+                }
+                v.text("role_val", role_disp, mono_st)
+                if s.snap.focus_editable {
+                    v.text("kind", "TEXT", warn_st)
+                } else {
+                    v.text("kind", "NON-TEXT", ok_st)
+                }
+            }
+            let vs = if s.snap.focus_val_settable { "yes" } else { "no" }
+            let ss = if s.snap.focus_sel_settable { "yes" } else { "no" }
+            v.text("focus_flags", "AXValue: $vs   AXSelectedTextRange: $ss", muted_st)
+        } else {
+            draw_kv_row(mut v, "kv_focus", "Focus", "-", label_st, muted_st)
+        }
+    }
+
+    draw_inset_divider(mut v, "diag_d2")
+
+    v.col(
+        "diag_log",
+        ui.Box {
+            w: .Fill,
+            h: .Fill,
+            gap: 6.0,
+            pad: ui.Insets { left: 0.0, top: 2.0, right: 0.0, bottom: 12.0 },
+        },
+    ) { mut v =>
+        let logging_on = s.has_snap && s.snap.logging_enabled
+        ui.kit.switch_compact(mut v, "log_sw", "Record events", logging_on, Msg.ToggleLogging, .Dark)
+
+        v.col("log_pad", ui.Box { w: .Fill, h: .Fill, gap: 6.0, pad: ui.Insets.xy(16.0, 0.0) }) { mut v =>
+            v.scroll(
+                "log_scroll",
+                ui.Box {
+                    w: .Fill,
+                    h: .Fill,
+                    style: log_box_st,
+                    pad: ui.Insets.all(8.0),
+                    gap: 2.0,
+                },
+            ) { mut v =>
+                if s.has_snap && !s.snap.log_lines.is_empty() {
+                    for i in 0u64..s.snap.log_lines.len() {
+                        v.col_ix(i, ui.Box { w: .Fill, h: .Hug }) { mut v =>
+                            v.text("line", s.snap.log_lines[i], mono_st)
+                        }
+                    }
+                } else {
+                    v.text("log_empty", "-", muted_st)
+                }
+            }
+
+            v.row("log_btns", ui.Box { w: .Fill, justify: .End, gap: 6.0 }) { mut v =>
+                let copy_lbl = if s.copied_ticks > 0u8 { "Copied" } else { "Copy" }
+                ui.kit.button(
+                    mut v,
+                    "copy_log",
+                    copy_lbl,
+                    ui.kit.ButtonStyle { kind: .Secondary, size: .Sm },
+                    .Dark,
+                    Msg.CopyLog,
+                )
+                ui.kit.button(
+                    mut v,
+                    "clear_log",
+                    "Clear",
+                    ui.kit.ButtonStyle { kind: .Secondary, size: .Sm },
+                    .Dark,
+                    Msg.ClearLog,
+                )
+            }
+        }
+    }
+}
+
+priv fn draw(_id: ui.app.Main, s: AppState, mut v: ui.View<Msg>) {
+    let t = ui.Theme.dark()
+    let bg_root = v.style(ui.Style { bg: .Some(t.bg) })
+    let titlebar_st = v.style(ui.Style { bg: .Some(t.surface) })
+    let win_title_st = v.style(ui.Style {
+        color: .Some(t.text),
+        font: ui.Font { size_pt: 13.0, face: ui.FACE_SEMIBOLD },
+    })
+    let ok_st = v.style(ui.Style {
+        color: .Some(ui.kit.kit_status_color(.Dark, .Ok)),
+        font: ui.Font { size_pt: 12.0, face: ui.FACE_MEDIUM },
+    })
+    let warn_st = v.style(ui.Style {
+        color: .Some(ui.kit.kit_status_color(.Dark, .Warn)),
+        font: ui.Font { size_pt: 12.0, face: ui.FACE_MEDIUM },
+    })
+    let muted_st = v.style(ui.Style {
+        color: .Some(t.muted),
+        font: ui.Font { size_pt: 11.5, face: ui.FACE_REGULAR },
+    })
+    let label_st = v.style(ui.Style {
+        color: .Some(t.muted),
+        font: ui.Font { size_pt: 12.0, face: ui.FACE_REGULAR },
+    })
+    let val_st = v.style(ui.Style {
+        color: .Some(t.text),
+        font: ui.Font { size_pt: 12.0, face: ui.FACE_MEDIUM },
+    })
+    let mono_st = v.style(ui.Style {
+        color: .Some(t.text),
+        font: ui.Font { size_pt: 11.0, face: ui.FACE_MONO },
+    })
+    let log_box_st = v.style(ui.Style {
+        bg: .Some(t.surface),
+        radius: 6.0,
+        border_w: 1.0,
+        border: .Some(t.subtle.with_alpha(0.22)),
+    })
+
+    let running = s.daemon_pid > 1i32
+
+    v.col(
+        "root",
+        ui.Box {
+            style: bg_root,
+            w: .Fill,
+            h: .Fill,
+            gap: 0.0,
+        },
+    ) { mut v =>
+        // Compact macOS unified titlebar.
+        v.row(
+            "titlebar",
+            ui.Box {
+                style: titlebar_st,
+                w: .Fill,
+                h: .Fixed { pt: 40.0 },
+                align: .Center,
+                justify: .SpaceBetween,
+                pad: ui.Insets { left: 88.0, top: 0.0, right: 16.0, bottom: 0.0 },
+            },
+        ) { mut v =>
+            v.text("app_name", "ResolveKeyFix", win_title_st)
+            if running {
+                let ram = format_ram(s.footprint_kb)
+                let label = if ram.is_empty() { "On" } else { ram }
+                v.text("status_lbl", label, ok_st)
+            } else {
+                v.text("status_lbl", "Off", muted_st)
+            }
+        }
+
+        // Flat underline tabs flush across the window.
+        v.col(
+            "tab_bar",
+            ui.Box {
+                style: titlebar_st,
+                w: .Fill,
+                h: .Hug,
+                pad: ui.Insets { left: 4.0, top: 0.0, right: 4.0, bottom: 0.0 },
+            },
+        ) { mut v =>
+            let tab_labels: Vec<str> = ["Settings", "Diagnostics"]
+            ui.kit.tabs(
+                mut v,
+                "main_tabs",
+                tab_labels,
+                s.active_tab,
+                .Underline,
+                .Dark,
+                { ix => Msg.SelectTab { index: ix } },
+            )
+        }
+
+        if s.active_tab == 0u64 {
+            v.scroll("content_s", ui.Box { w: .Fill, h: .Fill, gap: 0.0 }) { mut v =>
+                draw_settings_tab(mut v, s, label_st, warn_st)
+            }
+        } else {
+            v.col("content_d", ui.Box { w: .Fill, h: .Fill, gap: 0.0 }) { mut v =>
+                draw_diagnostics_tab(mut v, s, label_st, val_st, ok_st, warn_st, mono_st, muted_st, log_box_st)
+            }
+        }
+    }
+}
+
+priv fn is_daemon_mode() -> bool needs { std.sys.Env } {
+    let args = std.os.args()
+    for i in 0u64..args.len() {
+        if args[i] == "--daemon" {
+            return true
+        }
+    }
+    false
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, RkfSys } {
+        let paths = resolve_paths()
+
+        if is_daemon_mode() {
+            return run_daemon_loop(paths)
+        }
+
+        let cfg = load_config(paths)
+        let state = AppState {
+            paths: paths,
+            cfg: cfg,
+        }
+        refresh_state(mut state)
+        RkfSys.show_in_dock()
+
+        provide { ui.WindowHost } {
+            let r = ui.app.Runner.open<ui.app.Main, Msg>()
+            defer r.close()
+
+            let spec = ui.app.WindowSpec {
+                kind: .Standard {
+                    initial_size: ui.Size { w: 380.0, h: 360.0 },
+                    min: .Some(ui.Size { w: 350.0, h: 320.0 }),
+                },
+                theme: .Dark,
+            }
+
+            while r.next(
+                mut state,
+                { s, mut sh =>
+                    sh.window_with(ui.app.Main {}, "ResolveKeyFix", spec)
+                    sh.traffic_light_inset(ui.TrafficLightInset { start: 16.0, top: 14.0 })
+                    let interval_ms = if s.active_tab == 1u64 { 450i64 } else { 1500i64 }
+                    sh.every("poll", std.time.millis(interval_ms), Msg.Refresh)
+                },
+                draw,
+                { mut s, move msg, mut cmds =>
+                    match move msg {
+                        Msg.SelectTab { index } => {
+                            s.active_tab = index
+                            s.layout_menu_open = false
+                            refresh_state(mut s)
+                        },
+                        Msg.ToggleService => {
+                            if s.daemon_pid > 1i32 || s.plist_installed {
+                                let _ = stop_service(s.paths)
+                            } else {
+                                s.cfg.enabled = true
+                                let _ = start_service(s.paths, s.cfg)
+                            }
+                            refresh_state(mut s)
+                            cmds.after(std.time.millis(350i64), Msg.Refresh)
+                        },
+                        Msg.ToggleFixModifiers => {
+                            s.cfg.fix_modifiers_in_text_fields = !s.cfg.fix_modifiers_in_text_fields
+                            let _ = save_config(s.paths, s.cfg)
+                            reload_if_running(s.paths)
+                        },
+                        Msg.ToggleRestoreOnLeave => {
+                            s.cfg.restore_layout_on_leave = !s.cfg.restore_layout_on_leave
+                            let _ = save_config(s.paths, s.cfg)
+                            reload_if_running(s.paths)
+                        },
+                        Msg.ToggleLayoutMenu => {
+                            s.layout_menu_open = !s.layout_menu_open
+                        },
+                        Msg.PickShortcutLayout { index } => {
+                            s.layout_menu_open = false
+                            if index == 0u64 {
+                                s.cfg.shortcut_layout_id = ""
+                            } else {
+                                let ascii = ascii_sources(s.sources)
+                                let ix = index - 1u64
+                                if ix < ascii.len() {
+                                    s.cfg.shortcut_layout_id = ascii[ix].id.clone()
+                                }
+                            }
+                            let _ = save_config(s.paths, s.cfg)
+                            reload_if_running(s.paths)
+                            cmds.after(std.time.millis(120i64), Msg.Refresh)
+                        },
+                        Msg.ToggleLogging => {
+                            if s.daemon_pid > 1i32 {
+                                let cmd: u8 = if s.has_snap && s.snap.logging_enabled { 108u8 } else { 76u8 }
+                                let _ = send_daemon_cmd(s.paths, cmd)
+                                refresh_state(mut s)
+                            }
+                        },
+                        Msg.CopyLog => {
+                            if s.has_snap && !s.snap.log_lines.is_empty() {
+                                let joined = std.text.join(s.snap.log_lines, "\n")
+                                copy_text_to_clipboard(joined)
+                                s.copied_ticks = 3u8
+                            }
+                        },
+                        Msg.ClearLog => {
+                            if s.daemon_pid > 1i32 {
+                                let _ = send_daemon_cmd(s.paths, 67u8)
+                                refresh_state(mut s)
+                            }
+                        },
+                        Msg.OpenAccessibility => {
+                            open_accessibility_settings()
+                            cmds.after(std.time.millis(1000i64), Msg.Refresh)
+                        },
+                        Msg.Refresh => {
+                            refresh_state(mut s)
+                        },
+                    }
+                },
+            ) {}
+
+            if r.has_open_error(ui.app.Main {}) { 2u8 } else { 0u8 }
+        }
+    }
+}

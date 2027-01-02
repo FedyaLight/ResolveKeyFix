@@ -1,0 +1,936 @@
+namespace resolvekeyfix
+
+@derive(Copy, Eq)
+pub enum LayoutFixMode {
+    Disabled
+    OutsideResolve
+    NoShortcutLayout
+    Shortcuts
+    TextFieldUserLayout
+    ModifierShortcut
+    ManualOverride
+}
+
+pub fn mode_to_u8(m: LayoutFixMode) -> u8 {
+    match m {
+        LayoutFixMode.Disabled => 0u8,
+        LayoutFixMode.OutsideResolve => 1u8,
+        LayoutFixMode.NoShortcutLayout => 2u8,
+        LayoutFixMode.Shortcuts => 3u8,
+        LayoutFixMode.TextFieldUserLayout => 4u8,
+        LayoutFixMode.ModifierShortcut => 5u8,
+        LayoutFixMode.ManualOverride => 6u8,
+    }
+}
+
+pub fn mode_from_u8(v: u8) -> LayoutFixMode {
+    match v {
+        0u8 => LayoutFixMode.Disabled,
+        1u8 => LayoutFixMode.OutsideResolve,
+        2u8 => LayoutFixMode.NoShortcutLayout,
+        3u8 => LayoutFixMode.Shortcuts,
+        4u8 => LayoutFixMode.TextFieldUserLayout,
+        5u8 => LayoutFixMode.ModifierShortcut,
+        6u8 => LayoutFixMode.ManualOverride,
+        _ => LayoutFixMode.OutsideResolve,
+    }
+}
+
+pub fn mode_label(m: LayoutFixMode, badge: str) -> str {
+    match m {
+        LayoutFixMode.Disabled => "Paused",
+        LayoutFixMode.OutsideResolve => "Waiting for DaVinci Resolve",
+        LayoutFixMode.NoShortcutLayout => "No ASCII keyboard layout enabled",
+        LayoutFixMode.Shortcuts => "Shortcuts ($badge)",
+        LayoutFixMode.TextFieldUserLayout => "Text field ($badge)",
+        LayoutFixMode.ModifierShortcut => "Cmd/Ctrl shortcut ($badge)",
+        LayoutFixMode.ManualOverride => "Manual layout ($badge)",
+    }
+}
+
+@derive(Copy, Eq)
+pub enum ActionReason {
+    EnterText
+    EnterTimeline
+    LeaveResolve
+    FocusText
+    FocusTimeline
+    ModifierDown
+    ModifierUp
+    Escape
+    Quit
+    Disabled
+    Enabled
+    ShortcutChanged
+}
+
+pub fn reason_to_u8(r: ActionReason) -> u8 {
+    match r {
+        ActionReason.EnterText => 0u8,
+        ActionReason.EnterTimeline => 1u8,
+        ActionReason.LeaveResolve => 2u8,
+        ActionReason.FocusText => 3u8,
+        ActionReason.FocusTimeline => 4u8,
+        ActionReason.ModifierDown => 5u8,
+        ActionReason.ModifierUp => 6u8,
+        ActionReason.Escape => 7u8,
+        ActionReason.Quit => 8u8,
+        ActionReason.Disabled => 9u8,
+        ActionReason.Enabled => 10u8,
+        ActionReason.ShortcutChanged => 11u8,
+    }
+}
+
+pub fn reason_label(v: u8) -> str {
+    match v {
+        0u8 => "Entered Resolve in a text field",
+        1u8 => "Entered Resolve outside a text field",
+        2u8 => "Left Resolve",
+        3u8 => "Focused a text field",
+        4u8 => "Left a text field",
+        5u8 => "Held Cmd/Ctrl",
+        6u8 => "Released Cmd/Ctrl",
+        7u8 => "Pressed Escape",
+        8u8 => "Stopped ResolveKeyFix",
+        9u8 => "Paused",
+        10u8 => "Enabled",
+        11u8 => "Changed shortcut layout",
+        _ => "Layout switched",
+    }
+}
+
+@derive(Eq)
+pub struct LayoutAction {
+    pub target_layout_id: str
+    pub reason: ActionReason
+}
+
+// --- InputSourceDescriptor ---
+
+@derive(Eq)
+pub struct InputSourceDescriptor {
+    pub id: str
+    pub localized_name: str
+    pub is_ascii_capable: bool
+    pub primary_language_code: Option<str>
+}
+
+priv fn parse_primary_language(tag: Option<str>) -> Option<str> {
+    let raw = match tag {
+        .Some(t) => t,
+        .None => return .None,
+    }
+    let out = std.bytes.Bytes.new()
+    for i in 0u64..raw.len() {
+        let b = raw.byte(i)
+        if b == 45u8 || b == 95u8 { // '-' or '_'
+            break
+        }
+        if !std.text.is_ascii_alpha(b) {
+            return .None
+        }
+        out.push_byte(std.text.ascii_lower(b))
+    }
+    let code = out.to_str() catch {
+        std.Malformed { .. } => return .None,
+    }
+    if code.len() < 2u64 || code.len() > 3u64 {
+        return .None
+    }
+    if code == "und" || code == "mul" || code == "zxx" {
+        return .None
+    }
+    .Some(move code)
+}
+
+pub fn make_input_source(
+    id: str,
+    localized_name: str,
+    is_ascii_capable: bool,
+    language_tag: Option<str>,
+) -> InputSourceDescriptor {
+    let display = if localized_name.is_empty() { id.clone() } else { localized_name.clone() }
+    InputSourceDescriptor {
+        id: id.clone(),
+        localized_name: move display,
+        is_ascii_capable: is_ascii_capable,
+        primary_language_code: parse_primary_language(language_tag),
+    }
+}
+
+priv fn is_unicode_letter(c: std.text.Char) -> bool {
+    let u: u32 = c
+    if (u >= 65u32 && u <= 90u32) || (u >= 97u32 && u <= 122u32) { return true }
+    if u < 128u32 { return false }
+    if u >= 0x00C0u32 && u <= 0x024Fu32 && u != 0x00D7u32 && u != 0x00F7u32 { return true }
+    if u >= 0x0370u32 && u <= 0x1FFFu32 { return true }
+    if u >= 0x3040u32 && u <= 0xD7AFu32 { return true }
+    if u >= 0xF900u32 && u <= 0xFAFFu32 { return true }
+    false
+}
+
+pub fn short_badge(src: InputSourceDescriptor) -> str {
+    if src.primary_language_code is .Some(code) {
+        return std.text.ascii_upper_str(code)
+    }
+    if src.localized_name == src.id {
+        return "KB"
+    }
+    let letters = ""
+    let count: u64 = 0u64
+    let i: u64 = 0u64
+    let n = src.localized_name.len()
+    while i < n && count < 2u64 {
+        let dec = std.text.decode_char_bounded(src.localized_name, i, n)
+        if dec.len == 0u64 { break }
+        if is_unicode_letter(dec.c) {
+            std.text.push_char(mut letters, dec.c)
+            count = count + 1u64
+        }
+        i = i + dec.len
+    }
+    if letters.is_empty() {
+        return "KB"
+    }
+    std.text.upper(letters)
+}
+
+/// The shortcut default is English when available. Typing never uses this policy.
+pub fn shortcut_source_index(
+    sources: [InputSourceDescriptor],
+    preferred_id: Option<str>,
+) -> Option<u64> {
+    if preferred_id is .Some(pref) && !pref.is_empty() {
+        for i in 0u64..sources.len() {
+            if sources[i].is_ascii_capable && sources[i].id == pref {
+                return .Some(i)
+            }
+        }
+    }
+    for i in 0u64..sources.len() {
+        if sources[i].is_ascii_capable {
+            if sources[i].primary_language_code is .Some(lang) && lang == "en" {
+                return .Some(i)
+            }
+        }
+    }
+    for i in 0u64..sources.len() {
+        if sources[i].is_ascii_capable {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+pub fn shortcut_source_id(
+    sources: [InputSourceDescriptor],
+    preferred_id: Option<str>,
+) -> Option<str> {
+    match shortcut_source_index(sources, preferred_id) {
+        .Some(ix) => .Some(sources[ix].id.clone()),
+        .None => .None,
+    }
+}
+
+// --- ResolveFocusClassifier (Qt 5 DaVinci Resolve 21.x) ---
+
+@derive(Eq)
+pub struct FocusElementInfo {
+    pub role: str
+    pub subrole: str = ""
+    pub is_value_settable: bool = false
+    pub is_selected_text_range_settable: bool = false
+}
+
+priv fn is_non_text_role(role: str) -> bool {
+    role == "AXSlider"
+        || role == "AXCheckBox"
+        || role == "AXRadioButton"
+        || role == "AXButton"
+        || role == "AXPopUpButton"
+        || role == "AXMenuButton"
+        || role == "AXMenu"
+        || role == "AXMenuItem"
+        || role == "AXScrollBar"
+        || role == "AXIncrementor"
+        || role == "AXSplitter"
+        || role == "AXToolbar"
+        || role == "AXTabGroup"
+        || role == "AXSplitGroup"
+        || role == "AXStaticText"
+}
+
+priv fn is_direct_text_role(role: str) -> bool {
+    role == "AXTextField" || role == "AXTextArea" || role == "AXSearchField"
+}
+
+priv fn is_direct_text_subrole(subrole: str) -> bool {
+    subrole == "AXSearchField" || subrole == "AXSecureTextField"
+}
+
+pub fn is_editable_text(info: FocusElementInfo) -> bool {
+    if is_non_text_role(info.role) {
+        return false
+    }
+    if is_direct_text_role(info.role) || is_direct_text_subrole(info.subrole) {
+        return info.is_value_settable || info.is_selected_text_range_settable
+    }
+    if info.role == "AXComboBox" {
+        return info.is_value_settable || info.is_selected_text_range_settable
+    }
+    if info.role == "AXWebArea" {
+        return info.is_selected_text_range_settable
+    }
+    info.is_selected_text_range_settable
+}
+
+// --- LayoutStateMachine ---
+
+pub struct LayoutStateMachine {
+    pub is_enabled: bool
+    pub fix_modifiers_in_text_fields: bool
+    pub restore_layout_on_leave: bool
+    pub shortcut_layout_id: Option<str>
+    pub current_layout_id: str
+    pub user_preferred_layout_id: str
+    pub is_resolve_active: bool = false
+    pub is_in_text_field: bool = false
+    priv forced_shortcut_layout: bool = false
+    priv modifier_shortcut: bool = false
+    priv cancel_modifier_restore: bool = false
+    pub current_element_generation: i64 = 0i64
+    priv manual_override_element_generation: Option<i64> = .None
+}
+
+@derive(Copy, Eq)
+pub struct StateMachineOptions {
+    pub is_enabled: bool = true
+    pub fix_modifiers_in_text_fields: bool = true
+    pub restore_layout_on_leave: bool = true
+}
+
+pub fn make_state_machine(
+    shortcut_layout_id: Option<str>,
+    initial_layout_id: str,
+    opts: StateMachineOptions = StateMachineOptions {},
+) -> LayoutStateMachine {
+    LayoutStateMachine {
+        is_enabled: opts.is_enabled,
+        fix_modifiers_in_text_fields: opts.fix_modifiers_in_text_fields,
+        restore_layout_on_leave: opts.restore_layout_on_leave,
+        shortcut_layout_id: match shortcut_layout_id {
+            .Some(s) => if s.is_empty() { .None } else { .Some(s.clone()) },
+            .None => .None,
+        },
+        current_layout_id: initial_layout_id.clone(),
+        user_preferred_layout_id: initial_layout_id.clone(),
+    }
+}
+
+priv fn has_manual_override(sm: LayoutStateMachine) -> bool {
+    match sm.manual_override_element_generation {
+        .Some(gen) => gen == sm.current_element_generation,
+        .None => false,
+    }
+}
+
+pub fn sm_mode(sm: LayoutStateMachine) -> LayoutFixMode {
+    if !sm.is_enabled { return LayoutFixMode.Disabled }
+    if !sm.is_resolve_active { return LayoutFixMode.OutsideResolve }
+    if sm.shortcut_layout_id.is_none() { return LayoutFixMode.NoShortcutLayout }
+    if sm.modifier_shortcut { return LayoutFixMode.ModifierShortcut }
+    if sm.is_in_text_field { return LayoutFixMode.TextFieldUserLayout }
+    if has_manual_override(sm) { return LayoutFixMode.ManualOverride }
+    LayoutFixMode.Shortcuts
+}
+
+priv fn sm_select(sm: LayoutStateMachine, id: str, reason: ActionReason) -> Option<LayoutAction> {
+    if id.is_empty() || id == sm.current_layout_id {
+        return .None
+    }
+    .Some(LayoutAction { target_layout_id: id.clone(), reason: reason })
+}
+
+priv fn sm_follow_focus(mut sm: LayoutStateMachine, reason: ActionReason) -> Option<LayoutAction> {
+    if !sm.is_enabled || !sm.is_resolve_active || sm.modifier_shortcut {
+        return .None
+    }
+    let sc = match sm.shortcut_layout_id {
+        .Some(s) => s.clone(),
+        .None => return .None,
+    }
+    if sm.is_in_text_field {
+        sm.forced_shortcut_layout = false
+        let target = sm.user_preferred_layout_id.clone()
+        return sm_select(sm, target, reason)
+    }
+    if has_manual_override(sm) {
+        return .None
+    }
+    sm.forced_shortcut_layout = sm.user_preferred_layout_id != sc
+    sm_select(sm, sc, reason)
+}
+
+priv fn sm_stop_override(mut sm: LayoutStateMachine, reason: ActionReason) -> Option<LayoutAction> {
+    let should_restore = sm.is_resolve_active && (sm.forced_shortcut_layout || sm.modifier_shortcut)
+    sm.forced_shortcut_layout = false
+    sm.modifier_shortcut = false
+    sm.cancel_modifier_restore = false
+    sm.manual_override_element_generation = .None
+    if !should_restore {
+        return .None
+    }
+    let target = sm.user_preferred_layout_id.clone()
+    sm_select(sm, target, reason)
+}
+
+pub fn sm_handle_resolve_activated(
+    mut sm: LayoutStateMachine,
+    is_text_field: bool,
+    element_generation: i64,
+) -> Option<LayoutAction> {
+    sm.is_resolve_active = true
+    sm.is_in_text_field = is_text_field
+    sm.current_element_generation = element_generation
+    sm.manual_override_element_generation = .None
+    sm.modifier_shortcut = false
+    sm.cancel_modifier_restore = false
+    let reason = if is_text_field { ActionReason.EnterText } else { ActionReason.EnterTimeline }
+    sm_follow_focus(mut sm, reason)
+}
+
+pub fn sm_handle_resolve_deactivated(mut sm: LayoutStateMachine) -> Option<LayoutAction> {
+    let action = sm_stop_override(mut sm, ActionReason.LeaveResolve)
+    sm.is_resolve_active = false
+    if sm.restore_layout_on_leave { action } else { .None }
+}
+
+pub fn sm_handle_focus_changed(
+    mut sm: LayoutStateMachine,
+    is_text_field: bool,
+    element_generation: i64,
+) -> Option<LayoutAction> {
+    if !sm.is_resolve_active {
+        return .None
+    }
+    if element_generation != sm.current_element_generation || is_text_field {
+        sm.manual_override_element_generation = .None
+    }
+    sm.current_element_generation = element_generation
+    sm.is_in_text_field = is_text_field
+    let reason = if is_text_field { ActionReason.FocusText } else { ActionReason.FocusTimeline }
+    sm_follow_focus(mut sm, reason)
+}
+
+pub fn sm_handle_modifier_shortcut_state_changed(
+    mut sm: LayoutStateMachine,
+    active: bool,
+) -> Option<LayoutAction> {
+    if !sm.is_enabled || !sm.is_resolve_active {
+        return .None
+    }
+    let sc = match sm.shortcut_layout_id {
+        .Some(s) => s.clone(),
+        .None => return .None,
+    }
+    if active {
+        if !sm.fix_modifiers_in_text_fields || sm.modifier_shortcut || sm.current_layout_id == sc {
+            return .None
+        }
+        sm.modifier_shortcut = true
+        sm.cancel_modifier_restore = false
+        return sm_select(sm, sc, ActionReason.ModifierDown)
+    }
+    if !sm.modifier_shortcut {
+        return .None
+    }
+    sm.modifier_shortcut = false
+    let cancelled = sm.cancel_modifier_restore
+    sm.cancel_modifier_restore = false
+    if cancelled {
+        return .None
+    }
+    if has_manual_override(sm) {
+        let target = sm.user_preferred_layout_id.clone()
+        return sm_select(sm, target, ActionReason.ModifierUp)
+    }
+    sm_follow_focus(mut sm, ActionReason.ModifierUp)
+}
+
+pub fn sm_handle_space_pressed_while_modifier_held(
+    mut sm: LayoutStateMachine,
+    is_system_layout_switch_hotkey: bool,
+) {
+    if sm.modifier_shortcut && is_system_layout_switch_hotkey {
+        sm.cancel_modifier_restore = true
+    }
+}
+
+pub fn sm_handle_escape_pressed(mut sm: LayoutStateMachine) -> Option<LayoutAction> {
+    if !has_manual_override(sm) || sm.is_in_text_field {
+        return .None
+    }
+    sm.manual_override_element_generation = .None
+    sm_follow_focus(mut sm, ActionReason.Escape)
+}
+
+pub fn sm_handle_manual_user_layout_changed(mut sm: LayoutStateMachine, new_layout_id: str) {
+    if new_layout_id.is_empty() || new_layout_id == sm.current_layout_id {
+        return
+    }
+    sm.current_layout_id = new_layout_id.clone()
+    sm.user_preferred_layout_id = new_layout_id.clone()
+    sm.forced_shortcut_layout = false
+    if sm.modifier_shortcut {
+        sm.cancel_modifier_restore = true
+    }
+    let keep_override = if sm.is_enabled && sm.is_resolve_active && !sm.is_in_text_field {
+        match sm.shortcut_layout_id {
+            .Some(sc) => new_layout_id != sc,
+            .None => false,
+        }
+    } else {
+        false
+    }
+    if keep_override {
+        sm.manual_override_element_generation = .Some(sm.current_element_generation)
+    } else {
+        sm.manual_override_element_generation = .None
+    }
+}
+
+pub fn sm_handle_programmatic_layout_applied(mut sm: LayoutStateMachine, new_layout_id: str) {
+    sm.current_layout_id = new_layout_id.clone()
+}
+
+pub fn sm_handle_quit(mut sm: LayoutStateMachine) -> Option<LayoutAction> {
+    sm_stop_override(mut sm, ActionReason.Quit)
+}
+
+pub fn sm_set_enabled(mut sm: LayoutStateMachine, enabled: bool) -> Option<LayoutAction> {
+    sm.is_enabled = enabled
+    if enabled {
+        sm_follow_focus(mut sm, ActionReason.Enabled)
+    } else {
+        sm_stop_override(mut sm, ActionReason.Disabled)
+    }
+}
+
+pub fn sm_set_shortcut_layout_id(
+    mut sm: LayoutStateMachine,
+    new_id: Option<str>,
+) -> Option<LayoutAction> {
+    let cleaned: Option<str> = match new_id {
+        .Some(s) => if s.is_empty() { Option<str>.None } else { Option<str>.Some(s.clone()) },
+        .None => Option<str>.None,
+    }
+    sm.shortcut_layout_id = match cleaned {
+        .Some(s) => .Some(s.clone()),
+        .None => .None,
+    }
+    let target = match cleaned {
+        .Some(s) => s,
+        .None => return sm_stop_override(mut sm, ActionReason.ShortcutChanged),
+    }
+    if sm.modifier_shortcut && !sm.cancel_modifier_restore {
+        return sm_select(sm, target, ActionReason.ShortcutChanged)
+    }
+    sm_follow_focus(mut sm, ActionReason.ShortcutChanged)
+}
+
+pub fn sm_handle_enabled_sources_changed(
+    mut sm: LayoutStateMachine,
+    sources: [InputSourceDescriptor],
+    preferred_shortcut_id: Option<str>,
+) -> Option<LayoutAction> {
+    let has_user = false
+    let has_current = false
+    for i in 0u64..sources.len() {
+        if sources[i].id == sm.user_preferred_layout_id { has_user = true }
+        if sources[i].id == sm.current_layout_id { has_current = true }
+    }
+    if !has_user && has_current {
+        sm.user_preferred_layout_id = sm.current_layout_id.clone()
+        sm.forced_shortcut_layout = false
+    }
+    let target = shortcut_source_id(sources, preferred_shortcut_id)
+    if sm.shortcut_layout_id == target {
+        return .None
+    }
+    sm_set_shortcut_layout_id(mut sm, target)
+}
+
+// --- Persistent Config & IPC Models ---
+
+@derive(Eq, std.Json)
+pub struct Config {
+    pub enabled: bool = true
+    pub fix_modifiers_in_text_fields: bool = true
+    pub restore_layout_on_leave: bool = true
+    pub shortcut_layout_id: str = ""
+}
+
+@derive(Eq, std.Json)
+pub struct SourceInfo {
+    pub id: str = ""
+    pub name: str = ""
+    pub ascii: bool = false
+    pub lang: str = ""
+}
+
+@derive(Eq, std.Json)
+pub struct DaemonSnapshot {
+    pub trusted: bool = false
+    pub resolve_running: bool = false
+    pub resolve_active: bool = false
+    pub mode: u8 = 1u8
+    pub current_layout_id: str = ""
+    pub user_preferred_layout_id: str = ""
+    pub shortcut_layout_id: str = ""
+    pub focus_present: bool = false
+    pub focus_role: str = ""
+    pub focus_subrole: str = ""
+    pub focus_val_settable: bool = false
+    pub focus_sel_settable: bool = false
+    pub focus_editable: bool = false
+    pub logging_enabled: bool = false
+    pub sources: Vec<SourceInfo> = []
+    pub log_lines: Vec<str> = []
+}
+
+// --- Exported C-ABI Bridge for the C11 Daemon ---
+
+priv fn decode_utf8(bytes: [u8]) -> str {
+    let parsed: Option<str> = try std.text.from_utf8_slice(bytes)
+    parsed ?? ""
+}
+
+priv fn write_action(
+    action: Option<LayoutAction>,
+    mut out_target: [u8],
+    mut out_len: u32,
+    mut out_reason: u8,
+) -> u8 {
+    match action {
+        .None => {
+            out_len = 0u32
+            out_reason = 0u8
+            0u8
+        },
+        .Some(act) => {
+            let src = act.target_layout_id
+            let n = src.len()
+            let cap = out_target.len()
+            let copy_len = if n < cap { n } else { cap }
+            for i in 0u64..copy_len {
+                out_target[i] = src.byte(i)
+            }
+            out_len = copy_len.to_u32()
+            out_reason = reason_to_u8(act.reason)
+            1u8
+        },
+    }
+}
+
+priv fn copy_str_to_buf(s: str, mut buf: [u8], mut out_len: u32) {
+    let n = s.len()
+    let cap = buf.len()
+    let copy_len = if n < cap { n } else { cap }
+    for i in 0u64..copy_len {
+        buf[i] = s.byte(i)
+    }
+    out_len = copy_len.to_u32()
+}
+
+@export("rkf_sm_create")
+pub fn rkf_sm_create(
+    shortcut_id: [u8],
+    initial_id: [u8],
+    enabled: u8,
+    fix_mods: u8,
+    restore_on_leave: u8,
+) -> u64 {
+    let sc_str = decode_utf8(shortcut_id)
+    let sc: Option<str> = if sc_str.is_empty() { Option<str>.None } else { Option<str>.Some(move sc_str) }
+    let init = decode_utf8(initial_id)
+    let sm = make_state_machine(
+        sc,
+        init,
+        StateMachineOptions {
+            is_enabled: enabled != 0u8,
+            fix_modifiers_in_text_fields: fix_mods != 0u8,
+            restore_layout_on_leave: restore_on_leave != 0u8,
+        },
+    )
+    match std.hot.try_box_new(move sm) {
+        .Ok(h) => h,
+        .Err(_) => 0u64,
+    }
+}
+
+@export("rkf_sm_destroy")
+pub fn rkf_sm_destroy(handle: u64) {
+    if handle != 0u64 {
+        let _ = std.hot.try_box_drop<LayoutStateMachine>(handle)
+    }
+}
+
+@export("rkf_sm_classify_focus")
+pub fn rkf_sm_classify_focus(
+    role: [u8],
+    subrole: [u8],
+    val_settable: u8,
+    sel_settable: u8,
+) -> u8 {
+    let info = FocusElementInfo {
+        role: decode_utf8(role),
+        subrole: decode_utf8(subrole),
+        is_value_settable: val_settable != 0u8,
+        is_selected_text_range_settable: sel_settable != 0u8,
+    }
+    if is_editable_text(info) { 1u8 } else { 0u8 }
+}
+
+@export("rkf_sm_resolve_shortcut")
+pub fn rkf_sm_resolve_shortcut(
+    sources_tsv: [u8],
+    preferred_id: [u8],
+    mut out_id: [u8],
+    mut out_len: u32,
+) -> u8 {
+    let sources = parse_sources_tsv(decode_utf8(sources_tsv))
+    let pref_s = decode_utf8(preferred_id)
+    let pref: Option<str> = if pref_s.is_empty() { Option<str>.None } else { Option<str>.Some(move pref_s) }
+    match shortcut_source_id(sources, pref) {
+        .Some(id) => {
+            copy_str_to_buf(id, mut out_id, mut out_len)
+            1u8
+        },
+        .None => {
+            out_len = 0u32
+            0u8
+        },
+    }
+}
+
+priv fn parse_sources_tsv(text: str) -> Vec<InputSourceDescriptor> {
+    let out: Vec<InputSourceDescriptor> = []
+    let lines = text.lines()
+    for i in 0u64..lines.len() {
+        let line = lines[i]
+        if line.is_empty() { continue }
+        let cols = line.split("\t")
+        if cols.len() < 4u64 { continue }
+        let lang: Option<str> = if cols[3].is_empty() { Option<str>.None } else { Option<str>.Some(cols[3].clone()) }
+        out.push(make_input_source(cols[0], cols[1], cols[2] == "1", lang))
+    }
+    out
+}
+
+@export("rkf_sm_on_resolve_activated")
+pub fn rkf_sm_on_resolve_activated(
+    handle: u64,
+    is_text: u8,
+    gen: i64,
+    mut out_target: [u8],
+    mut out_len: u32,
+    mut out_reason: u8,
+) -> u8 {
+    let act = std.hot.try_with_box_mut<LayoutStateMachine, Option<LayoutAction>>(handle) { mut sm =>
+        sm_handle_resolve_activated(mut sm, is_text != 0u8, gen)
+    } ?? .None
+    write_action(act, mut out_target, mut out_len, mut out_reason)
+}
+
+@export("rkf_sm_on_resolve_deactivated")
+pub fn rkf_sm_on_resolve_deactivated(
+    handle: u64,
+    mut out_target: [u8],
+    mut out_len: u32,
+    mut out_reason: u8,
+) -> u8 {
+    let act = std.hot.try_with_box_mut<LayoutStateMachine, Option<LayoutAction>>(handle) { mut sm =>
+        sm_handle_resolve_deactivated(mut sm)
+    } ?? .None
+    write_action(act, mut out_target, mut out_len, mut out_reason)
+}
+
+@export("rkf_sm_on_focus_changed")
+pub fn rkf_sm_on_focus_changed(
+    handle: u64,
+    is_text: u8,
+    gen: i64,
+    mut out_target: [u8],
+    mut out_len: u32,
+    mut out_reason: u8,
+) -> u8 {
+    let act = std.hot.try_with_box_mut<LayoutStateMachine, Option<LayoutAction>>(handle) { mut sm =>
+        sm_handle_focus_changed(mut sm, is_text != 0u8, gen)
+    } ?? .None
+    write_action(act, mut out_target, mut out_len, mut out_reason)
+}
+
+@export("rkf_sm_on_modifier_changed")
+pub fn rkf_sm_on_modifier_changed(
+    handle: u64,
+    active: u8,
+    mut out_target: [u8],
+    mut out_len: u32,
+    mut out_reason: u8,
+) -> u8 {
+    let act = std.hot.try_with_box_mut<LayoutStateMachine, Option<LayoutAction>>(handle) { mut sm =>
+        sm_handle_modifier_shortcut_state_changed(mut sm, active != 0u8)
+    } ?? .None
+    write_action(act, mut out_target, mut out_len, mut out_reason)
+}
+
+@export("rkf_sm_on_space_with_mod")
+pub fn rkf_sm_on_space_with_mod(handle: u64, is_sys_hotkey: u8) {
+    let _ = std.hot.try_with_box_mut<LayoutStateMachine, ()>(handle) { mut sm =>
+        sm_handle_space_pressed_while_modifier_held(mut sm, is_sys_hotkey != 0u8)
+    }
+}
+
+@export("rkf_sm_on_escape")
+pub fn rkf_sm_on_escape(
+    handle: u64,
+    mut out_target: [u8],
+    mut out_len: u32,
+    mut out_reason: u8,
+) -> u8 {
+    let act = std.hot.try_with_box_mut<LayoutStateMachine, Option<LayoutAction>>(handle) { mut sm =>
+        sm_handle_escape_pressed(mut sm)
+    } ?? .None
+    write_action(act, mut out_target, mut out_len, mut out_reason)
+}
+
+@export("rkf_sm_on_manual_layout")
+pub fn rkf_sm_on_manual_layout(handle: u64, new_id: [u8]) {
+    let id = decode_utf8(new_id)
+    let _ = std.hot.try_with_box_mut<LayoutStateMachine, ()>(handle) { mut sm =>
+        sm_handle_manual_user_layout_changed(mut sm, id)
+    }
+}
+
+@export("rkf_sm_on_programmatic_applied")
+pub fn rkf_sm_on_programmatic_applied(handle: u64, new_id: [u8]) {
+    let id = decode_utf8(new_id)
+    let _ = std.hot.try_with_box_mut<LayoutStateMachine, ()>(handle) { mut sm =>
+        sm_handle_programmatic_layout_applied(mut sm, id)
+    }
+}
+
+@export("rkf_sm_on_quit")
+pub fn rkf_sm_on_quit(
+    handle: u64,
+    mut out_target: [u8],
+    mut out_len: u32,
+    mut out_reason: u8,
+) -> u8 {
+    let act = std.hot.try_with_box_mut<LayoutStateMachine, Option<LayoutAction>>(handle) { mut sm =>
+        sm_handle_quit(mut sm)
+    } ?? .None
+    write_action(act, mut out_target, mut out_len, mut out_reason)
+}
+
+@export("rkf_sm_set_enabled")
+pub fn rkf_sm_set_enabled(
+    handle: u64,
+    enabled: u8,
+    mut out_target: [u8],
+    mut out_len: u32,
+    mut out_reason: u8,
+) -> u8 {
+    let act = std.hot.try_with_box_mut<LayoutStateMachine, Option<LayoutAction>>(handle) { mut sm =>
+        sm_set_enabled(mut sm, enabled != 0u8)
+    } ?? .None
+    write_action(act, mut out_target, mut out_len, mut out_reason)
+}
+
+@export("rkf_sm_set_flags")
+pub fn rkf_sm_set_flags(handle: u64, fix_mods: u8, restore_on_leave: u8) {
+    let _ = std.hot.try_with_box_mut<LayoutStateMachine, ()>(handle) { mut sm =>
+        sm.fix_modifiers_in_text_fields = fix_mods != 0u8
+        sm.restore_layout_on_leave = restore_on_leave != 0u8
+    }
+}
+
+@export("rkf_sm_set_shortcut_id")
+pub fn rkf_sm_set_shortcut_id(
+    handle: u64,
+    shortcut_id: [u8],
+    mut out_target: [u8],
+    mut out_len: u32,
+    mut out_reason: u8,
+) -> u8 {
+    let sc_s = decode_utf8(shortcut_id)
+    let act = std.hot.try_with_box_mut<LayoutStateMachine, Option<LayoutAction>>(handle) { mut sm =>
+        let opt: Option<str> = if sc_s.is_empty() { Option<str>.None } else { Option<str>.Some(sc_s.clone()) }
+        sm_set_shortcut_layout_id(mut sm, opt)
+    } ?? .None
+    write_action(act, mut out_target, mut out_len, mut out_reason)
+}
+
+@export("rkf_sm_on_sources_changed")
+pub fn rkf_sm_on_sources_changed(
+    handle: u64,
+    sources_tsv: [u8],
+    preferred_id: [u8],
+    mut out_target: [u8],
+    mut out_len: u32,
+    mut out_reason: u8,
+) -> u8 {
+    let sources = parse_sources_tsv(decode_utf8(sources_tsv))
+    let pref_s = decode_utf8(preferred_id)
+    let act = std.hot.try_with_box_mut<LayoutStateMachine, Option<LayoutAction>>(handle) { mut sm =>
+        let pref: Option<str> = if pref_s.is_empty() { Option<str>.None } else { Option<str>.Some(pref_s.clone()) }
+        sm_handle_enabled_sources_changed(mut sm, sources, pref)
+    } ?? .None
+    write_action(act, mut out_target, mut out_len, mut out_reason)
+}
+
+priv struct SmReadout {
+    mode: u8
+    is_enabled: u8
+    is_active: u8
+    cur: str
+    usr: str
+    sc: str
+}
+
+@export("rkf_sm_get_state")
+pub fn rkf_sm_get_state(
+    handle: u64,
+    mut out_mode: u8,
+    mut out_is_enabled: u8,
+    mut out_is_active: u8,
+    mut cur_buf: [u8],
+    mut cur_len: u32,
+    mut usr_buf: [u8],
+    mut usr_len: u32,
+    mut sc_buf: [u8],
+    mut sc_len: u32,
+) {
+    let ro = std.hot.try_with_box<LayoutStateMachine, SmReadout>(handle) { sm =>
+        let sc = match sm.shortcut_layout_id {
+            .Some(s) => s.clone(),
+            .None => "",
+        }
+        SmReadout {
+            mode: mode_to_u8(sm_mode(sm)),
+            is_enabled: if sm.is_enabled { 1u8 } else { 0u8 },
+            is_active: if sm.is_resolve_active { 1u8 } else { 0u8 },
+            cur: sm.current_layout_id.clone(),
+            usr: sm.user_preferred_layout_id.clone(),
+            sc: move sc,
+        }
+    }
+    if ro is .Some(r) {
+        out_mode = r.mode
+        out_is_enabled = r.is_enabled
+        out_is_active = r.is_active
+        copy_str_to_buf(r.cur, mut cur_buf, mut cur_len)
+        copy_str_to_buf(r.usr, mut usr_buf, mut usr_len)
+        copy_str_to_buf(r.sc, mut sc_buf, mut sc_len)
+    }
+}

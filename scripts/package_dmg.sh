@@ -1,14 +1,25 @@
 #!/usr/bin/env bash
-# Requires dmgbuild 1.6.7 in the selected Python environment.
+# Requires dmgbuild 1.6.7 in the selected Python environment (or auto-installs in /tmp/rkf-dmg-venv).
 set -euo pipefail
 cd "$(dirname "$0")/.."
 ./scripts/build_app.sh --distribution
 out="$PWD/build/release"
 app="$out/ResolveKeyFix.app"
-file=ResolveKeyFix-macOS-universal.dmg
+file=ResolveKeyFix-macOS-arm64.dmg
 codesign -dv "$app" 2>&1 | grep '^Signature=adhoc$'
 swift scripts/dmg_background.swift "$out/install.png"
-"${PYTHON:-python3}" - "$app" "$out/$file" "$out/install.png" <<'PY'
+
+PY="${PYTHON:-python3}"
+if ! "$PY" -c "import dmgbuild" >/dev/null 2>&1; then
+    VENV="/tmp/rkf-dmg-venv"
+    if [ ! -x "$VENV/bin/python" ]; then
+        python3 -m venv "$VENV"
+        "$VENV/bin/pip" install -q "dmgbuild==1.6.7"
+    fi
+    PY="$VENV/bin/python"
+fi
+
+"$PY" - "$app" "$out/$file" "$out/install.png" <<'PY'
 from pathlib import Path
 import sys
 import dmgbuild

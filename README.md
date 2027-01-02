@@ -6,88 +6,79 @@
 
 **Edit with your usual DaVinci Resolve shortcuts. Type in your own language.**
 
-A free macOS menu bar app that switches keyboard layouts as you move between the timeline and text fields.
+An ultra-lightweight macOS utility written in [Blood](https://blood-lang.org/) + C11 that switches keyboard layouts automatically as you move between the timeline and text fields in DaVinci Resolve.
 
-<a href="https://github.com/FedyaLight/ResolveKeyFix/releases/latest/download/ResolveKeyFix-macOS-universal.dmg"><img src="docs/assets/download-en.svg" width="254" alt="Download ResolveKeyFix for macOS"></a>
+<a href="https://github.com/FedyaLight/ResolveKeyFix/releases/latest/download/ResolveKeyFix-macOS-arm64.dmg"><img src="docs/assets/download-en.svg" width="254" alt="Download ResolveKeyFix for macOS"></a>
 
-macOS 13+ · Apple Silicon & Intel · [Release notes and SHA-256](https://github.com/FedyaLight/ResolveKeyFix/releases/latest)
+macOS 15+ · Apple Silicon (`arm64`) · ~5.8 MB RAM · [Release notes and SHA-256](https://github.com/FedyaLight/ResolveKeyFix/releases/latest)
 
 <img src="docs/assets/keyboard-en-de.gif" width="820" alt="L starts playback on the English layout. The title field switches to German for Alpenglühen. Back on the timeline, the layout returns to English and B activates Blade mode.">
 
-[Installation](#installation) · [Settings](#settings) · [Compatibility](#compatibility) · [Privacy](#privacy) · [Build](#build-from-source)
+[Installation](#installation) · [Architecture](#architecture) · [Settings & Diagnostics](#settings--diagnostics) · [Privacy](#privacy) · [Build](#build-from-source)
 
 </div>
 
 ## How it works
 
-Press <kbd>L</kbd> to play, click a title and type, then return to the timeline and press <kbd>B</kbd> for Blade mode. ResolveKeyFix handles the layout changes shown in the illustration above.
+Press <kbd>L</kbd> to play, click a title and type, then return to the timeline and press <kbd>B</kbd> for Blade mode. ResolveKeyFix handles layout switching automatically:
 
 - **Timeline and tools** use your shortcut layout. Your Resolve keyboard preset stays intact.
-- **Editable fields** use your last typing layout. Change it in a title or in another app and ResolveKeyFix remembers that exact input source, even if you have several variants of one language.
-- **Leaving Resolve** restores the typing layout by default. No Resolve plugin or external scripting setup is required.
+- **Editable text fields** use your last typing layout. Change it in a title or in another app and ResolveKeyFix remembers that exact input source, even across variants of the same language.
+- **Cmd / Ctrl shortcuts inside text fields** temporarily switch to the shortcut layout while held (skipping Control when macOS uses it for layout switching).
+- **Leaving Resolve** restores your typing layout by default.
 
 ## Installation
 
-1. Download the [universal DMG](https://github.com/FedyaLight/ResolveKeyFix/releases/latest/download/ResolveKeyFix-macOS-universal.dmg) and its [SHA-256 file](https://github.com/FedyaLight/ResolveKeyFix/releases/latest/download/ResolveKeyFix-macOS-universal.dmg.sha256) into Downloads. Check the image in Terminal.
+1. Download [ResolveKeyFix-macOS-arm64.dmg](https://github.com/FedyaLight/ResolveKeyFix/releases/latest/download/ResolveKeyFix-macOS-arm64.dmg) and its [SHA-256 file](https://github.com/FedyaLight/ResolveKeyFix/releases/latest/download/ResolveKeyFix-macOS-arm64.dmg.sha256) into Downloads, then verify:
 
    ```sh
-   cd ~/Downloads && shasum -a 256 -c ResolveKeyFix-macOS-universal.dmg.sha256
+   cd ~/Downloads && shasum -a 256 -c ResolveKeyFix-macOS-arm64.dmg.sha256
    ```
 
-2. After you see `OK`, open the DMG and drag **ResolveKeyFix** to **Applications**. Eject the image.
-3. Launch the app from Applications. Look for the keyboard icon in the menu bar. Allow **ResolveKeyFix** under **System Settings → Privacy & Security → Accessibility**. If you update the app, macOS may ask you to grant access again.
+2. Open the DMG and drag **ResolveKeyFix** to **Applications**. Eject the image.
+3. Launch **ResolveKeyFix** from Applications, enable **Run in background**, and allow **ResolveKeyFix** under **System Settings → Privacy & Security → Accessibility**. Close the window — the UI unloads (`0 MB`) while the background daemon keeps running.
 
 ### If macOS blocks the app
 
-This release is ad-hoc signed. It has no Developer ID signature or Apple notarization. See [Apple’s guide to opening downloaded apps](https://support.apple.com/en-us/102445) for the **Open Anyway** option.
-
-If macOS reports the app as damaged, first verify the image as above. **Only for a verified copy you trust from this repository**, the following commands remove the quarantine flag from this app and launch it. This bypasses the quarantine check for this copy. Stop if the checksum fails or macOS reports malware.
+This release is ad-hoc signed without Developer ID or Apple notarization. See [Apple’s guide to opening downloaded apps](https://support.apple.com/en-us/102445) for **Open Anyway**. For a checksum-verified copy from this repository, you can also clear quarantine:
 
 ```sh
 sudo xattr -dr com.apple.quarantine "/Applications/ResolveKeyFix.app"
 open "/Applications/ResolveKeyFix.app"
 ```
 
-## Settings
+## Architecture
 
-| Menu item | What it does |
+A single native Apple Silicon (`arm64`) app bundle (`/Applications/ResolveKeyFix.app`, `~1.6 MB`) with two modes:
+
+- **Background daemon (`ResolveKeyFix --daemon`)** — managed by `launchd` (`~/Library/LaunchAgents/com.fedaefimov.ResolveKeyFix.plist`). Never initializes AppKit UI, WindowServer surfaces, or a menu bar icon; uses **~5.8 MB** physical memory and **0.0% CPU** when DaVinci Resolve is not frontmost:
+  - **Blood state machine (`core.blood`)** — handles all focus/layout transitions, manual overrides, echo suppression, and Qt5 Accessibility classification.
+  - **Minimal C11 macOS bridge (`native/resolvekeyfix_mac.c`)** — connects directly to `Carbon` (`TIS*`), `ApplicationServices` (`AXObserver` / `AXUIElement`), `CoreGraphics` (listen-only `CGEventTap` active **only while DaVinci Resolve is frontmost**), `CoreFoundation` (`CFNotificationCenter`, `CFPreferences`), and `NSWorkspace` notifications.
+- **Settings & Diagnostics GUI (`ResolveKeyFix.app`)** — built with Blood's native `pkg/ui`. Appears in the Dock only while the window is open; closing the window unloads the GUI completely (`0 MB`) while the background service keeps running.
+
+## Settings & Diagnostics
+
+| Tab | Controls |
 | --- | --- |
-| **Shortcut Layout → Automatic** | Prefers an enabled English layout, then the first ASCII-capable source. Pick a specific layout to match your keyboard preset. |
-| **Use shortcut layout for ⌘ and ⌃ in text fields** | Switches temporarily while you hold a modifier. Control is skipped when macOS reports a layout switch using it. Turn this off if it interrupts composition. |
-| **Restore typing layout when leaving Resolve** | Keeps the last layout you selected for typing when you switch apps. |
-| **Launch at Login** | Starts the menu bar app automatically. Optional. |
-
-## Compatibility
-
-The app targets macOS 13 and later. Your version of Resolve may require a newer system. Typing layouts come from macOS independently of the interface language.
-
-| Setup | Evidence |
-| --- | --- |
-| Apple Silicon · Resolve Studio 21.2.2 | Development setup. Timeline focus and layout switching observed on a Mac. |
-| Other layouts, same-language variants and input modes | Simulated transitions with 236 layout IDs and 48 input mode IDs. These checks cover state changes, not live typing. |
-| Intel Macs, Resolve Free, third-party editors and composition-based IMEs | Real-world reports welcome. |
-
-Some custom fields may expose incomplete Accessibility information. Select your typing layout manually there. The override lasts until focus changes or you press <kbd>Esc</kbd>. If no ASCII-capable source is enabled, switching pauses.
-
-[Report a layout or focus issue](https://github.com/FedyaLight/ResolveKeyFix/issues/new?template=layout.yml) · [Share a working setup](https://github.com/FedyaLight/ResolveKeyFix/issues/new?template=compatibility.yml)
+| **Settings** | **Run in background** (installs/starts or stops/removes the `LaunchAgent`), **Shortcut layout for Cmd / Ctrl in text fields**, **Restore typing layout on leave**, and **Shortcut layout** (`Automatic` or any enabled ASCII-capable layout). Changes apply immediately without restarting the daemon. |
+| **Diagnostics** | Live Accessibility status, DaVinci Resolve state, active mode, Current / Typing / Shortcut layouts, focused Qt5 Accessibility role & settable flags (`TEXT` / `NON-TEXT`), and an opt-in in-memory **Event Log** (up to 100 events) with **Copy** and **Clear**. |
 
 ## Privacy
 
-Accessibility lets ResolveKeyFix identify editable controls. While enabled with Resolve in front, it observes modifiers, key codes and mouse releases to recheck focus. It checks control roles and whether text properties can be edited. It never reads field contents or records typed characters.
+Accessibility allows ResolveKeyFix to identify editable controls. While enabled with DaVinci Resolve in front, it observes modifiers, key codes, and mouse releases via a listen-only event tap to recheck focus. It checks control roles and whether text properties are settable — it never reads field contents or records typed characters.
 
-The app observes macOS input-source changes across apps to keep track of your typing choice. It runs locally, with no network requests or telemetry. **Focus Diagnostics → Record events in memory** is off by default. It retains up to 100 recent events, including layout names and control roles. Turning it off or quitting clears the buffer. Review any copied entries before sharing.
+The daemon runs 100% locally with no network requests or telemetry. **Diagnostics → Record events** is off by default; turning it off or stopping the service clears the in-memory buffer immediately.
 
 ## Build from source
 
-Use a Swift 6 toolchain on macOS. The app has no third-party runtime dependencies.
+Requires [Blood 0.0.30+](https://blood-lang.org/) and macOS 15+ (Apple Silicon):
 
 ```sh
-swift test
-./scripts/build_app.sh
-open build/ResolveKeyFix.app
+./scripts/build_app.sh --install
+open /Applications/ResolveKeyFix.app
 ```
 
-The build script uses a local Apple Development identity when available. See [Building and packaging](docs/build.md) for the universal release, checks and artwork.
+See [docs/build.md](docs/build.md) for distribution and DMG packaging instructions.
 
 ## License
 
